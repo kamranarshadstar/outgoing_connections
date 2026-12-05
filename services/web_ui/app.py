@@ -10,6 +10,7 @@ detail with "why this ISP", set category), Rule tester.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -127,7 +128,17 @@ def flash(request: Request, message: str, level: str = "ok") -> None:
     request.session.setdefault("flash", []).append([level, message])
 
 
+LIVE_PAGES = {"dashboard", "rules", "destinations", "destination"}
+
+
 def render(request: Request, name: str, status_code: int = 200, **ctx) -> HTMLResponse:
+    page = name.split(".")[0]
+    if page in LIVE_PAGES and request.session.get("user") and status_code == 200:
+        try:
+            with db() as conn:
+                ctx["live_token"] = live_token(conn)
+        except psycopg.Error:
+            pass
     ctx.update(request=request, user=request.session.get("user"), csrf=request.session.get("csrf", ""),
                messages=request.session.pop("flash", []), nav=name.split(".")[0])
     return templates.TemplateResponse(request, name, ctx, status_code=status_code)
@@ -218,6 +229,29 @@ def logout(request: Request, csrf: str = Form("")):
     check_csrf(request, csrf)
     request.session.clear()
     return back("/login")
+
+
+def live_token(conn) -> str:
+    """Changes when anything a page shows from the export or the rules changes."""
+    export = read_json(EXPORT_DIR / "status.json") or {}
+    # older exporters have no digest: fall back to the per-rule route counts
+    exported = export.get("routes_digest") or json.dumps(
+        [export.get("routes"), export.get("rule_hits")], sort_keys=True, default=str)
+    rules = conn.execute("SELECT count(*) AS n, max(updated_at) AS u, max(created_at) AS c "
+                         "FROM routing_rules").fetchone()
+    # New destinations alone don't count: on a busy network that would reload
+    # every few seconds. They show up once enriched and exported.
+    raw = f"{exported}|{rules['n']}|{rules['u']}|{rules['c']}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+@app.get("/api/live")
+def api_live(request: Request):
+    """Polled by app.js so open pages refresh after an export or a rule change."""
+    if not request.session.get("user"):
+        return JSONResponse({"error": "login required"}, status_code=401)
+    with db() as conn:
+        return {"token": live_token(conn)}
 
 
 @app.get("/healthz")
@@ -569,7 +603,8 @@ def destination_category(request: Request, dest_id: int, csrf: str = Form(""), c
         return back(f"/destinations/{dest_id}")
     with db() as conn:
         conn.execute("UPDATE destination_routes SET category = %s WHERE id = %s", (category or None, dest_id))
-    flash(request, f"Category set to “{category}”." if category else "Category cleared.")
+    flash(request, (f"Category set to “{category}”." if category else "Category cleared.")
+          + " The route is re-exported within seconds and this page updates by itself.")
     return back(f"/destinations/{dest_id}")
 
 

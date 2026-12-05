@@ -17,6 +17,7 @@ Every EXPORT_INTERVAL_SECONDS, and within seconds of a Routing Rules change
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -114,7 +115,17 @@ def run_cycle(conn) -> dict:
 
     write_exports(routes)
     return {"stale_marked": stale, "routes": len(routes), "target_isp_updated": len(changes),
-            "rule_hits": dict(rule_hits)}
+            "rule_hits": dict(rule_hits), "routes_digest": routes_digest(routes)}
+
+
+def routes_digest(routes: list[dict]) -> str:
+    """Fingerprint of what was exported (which IP goes where, decided by which
+    rule). It changes only when routing changes, not on every interval, so the
+    Web UI can refresh its pages exactly when there is something new to show."""
+    h = hashlib.sha256()
+    for r in routes:  # already ordered by destination_ip
+        h.update(f"{r['destination_ip']}|{r['target_isp']}|{r['matched_rule_id']}\n".encode())
+    return h.hexdigest()[:16]
 
 
 def write_exports(routes: list[dict]) -> None:

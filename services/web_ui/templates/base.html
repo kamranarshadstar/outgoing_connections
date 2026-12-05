@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body{% if live_token %} data-live="{{ live_token }}"{% endif %}>
 {% if user %}
 <header class="topbar">
   <a class="brand" href="/">ISP Routing</a>
@@ -25,6 +25,8 @@
 </header>
 {% endif %}
 <main class="{% block main_class %}page{% endblock %}">
+  <div class="flash warn live-banner" role="status" hidden>Routes or rules changed.
+    <a href="" class="live-reload">Refresh</a> to see the latest.</div>
   {% for level, message in messages %}
   <div class="flash {{ level }}" role="status">{{ message }}</div>
   {% endfor %}

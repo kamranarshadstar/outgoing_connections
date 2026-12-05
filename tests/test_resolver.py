@@ -87,3 +87,13 @@ def test_validate_rule():
     for t, v in [("ip", "nope"), ("domain", "localhost"), ("asn", "x1"), ("country", "DEU"), ("bogus", "x"), ("org", "")]:
         with pytest.raises(ValueError):
             validate_rule(t, v)
+
+
+def test_routes_digest_changes_only_with_routing():
+    exporter = __import__("exporter")
+    a = [{"destination_ip": "1.1.1.1", "target_isp": "isp1", "matched_rule_id": 1, "hit_count": 5},
+         {"destination_ip": "8.8.8.8", "target_isp": "isp2", "matched_rule_id": 2, "hit_count": 9}]
+    same_routing = [dict(r, hit_count=r["hit_count"] + 100) for r in a]   # only traffic changed
+    moved = [a[0], dict(a[1], target_isp="isp1", matched_rule_id=5)]      # e.g. category changed
+    assert exporter.routes_digest(a) == exporter.routes_digest(same_routing)
+    assert exporter.routes_digest(a) != exporter.routes_digest(moved)

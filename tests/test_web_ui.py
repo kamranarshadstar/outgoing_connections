@@ -48,3 +48,9 @@ def test_ago():
     assert app.ago(None) == "never"
     assert app.ago(now - timedelta(minutes=5)) == "5m ago"
     assert app.ago(now - timedelta(days=2, hours=3)) == "2d ago"
+
+
+def test_live_endpoint_requires_login():
+    from fastapi.testclient import TestClient
+    res = TestClient(app.app).get("/api/live")
+    assert res.status_code == 401 and res.json() == {"error": "login required"}

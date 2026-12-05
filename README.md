@@ -310,6 +310,15 @@ listens, waits about a second to group a burst of edits into one export, then
 re-resolves and rewrites the files. **Apply now** sends the same notification
 by hand.
 
+**Pages update live.** The dashboard, Routing Rules, Destinations and a
+destination's detail page check every 3 seconds whether routing changed (a new
+export with different routes, or a rule added, edited or removed, also from
+`psql` or another browser) and reload by themselves. Set a category on a
+destination and its **Exported ISP** switches about 2–3 seconds later, without
+refreshing. If you are typing in a form at that moment, a banner offers
+**Refresh** instead, so nothing you entered is lost. A routine 60-second export
+that changes nothing does not reload the page.
+
 **Network access.** The UI listens on all interfaces (`UI_BIND=0.0.0.0`), so
 anyone who can reach the host on port 8081 sees the login page. Use a strong
 `UI_ADMIN_PASSWORD`, and limit the port to trusted subnets with the host
