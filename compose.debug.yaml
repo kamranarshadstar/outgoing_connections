@@ -1,0 +1,11 @@
+# Optional: expose master-db and the broker on the host loopback for debugging.
+#   docker compose -f compose.yaml -f compose.debug.yaml up -d
+# Services that sit only on the internal `backend` network cannot publish
+# ports, so they are additionally attached to `edge` here.
+services:
+  master-db:
+    ports: ["127.0.0.1:${DEBUG_PG_PORT:-5432}:5432"]
+    networks: [backend, edge]
+  broker:
+    ports: ["127.0.0.1:${DEBUG_REDIS_PORT:-6379}:6379"]
+    networks: [backend, edge]

@@ -1,0 +1,201 @@
+# Outbound destination ISP-routing system
+#   collectors -> ingest-api -> broker -> ingest-consumer -> master-db
+#   master-db  -> enricher-worker (pending -> active)
+#   master-db  -> route-exporter  (stale expiry, rule resolution, file export)
+name: isp-routing
+
+x-app: &app
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+x-db-env: &db-env
+  POSTGRES_HOST: master-db
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:-master_db}
+  POSTGRES_USER: ${POSTGRES_USER:-routing}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+x-broker-env: &broker-env
+  REDIS_HOST: broker
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+  BROKER_STREAM: ${BROKER_STREAM:-routing:events}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+services:
+  # ------------------------------------------------------------ Target Store
+  master-db:
+    image: postgres:17.2-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-master_db}
+      POSTGRES_USER: ${POSTGRES_USER:-routing}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks: [backend]
+    shm_size: 128mb
+
+  # ---------------------------------------------------------- Message Broker
+  broker:
+    image: redis:7.4.1-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server
+        --appendonly yes --appendfsync everysec
+        --maxmemory ${BROKER_MAXMEMORY:-256mb} --maxmemory-policy noeviction
+        --requirepass "$$REDIS_PASSWORD"
+    volumes:
+      - brokerdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    networks: [backend]
+
+  # --------------------------------------------------------- Ingest Endpoint
+  ingest-api:
+    <<: *app
+    build: { context: ./services, dockerfile: ingest_api/Dockerfile }
+    image: isp-routing/ingest-api:1.0.0
+    environment:
+      <<: *broker-env
+      INGEST_API_TOKEN: ${INGEST_API_TOKEN:-}
+      INGEST_MAX_BATCH: ${INGEST_MAX_BATCH:-1000}
+      BROKER_STREAM_MAXLEN: ${BROKER_STREAM_MAXLEN:-1000000}
+    ports:
+      - "${INGEST_BIND:-0.0.0.0}:${INGEST_PORT:-8080}:8080"   # the ONLY published port
+    depends_on:
+      broker: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks: [backend, edge]
+
+  # --------------------------------------------------------- Ingest Consumer
+  ingest-consumer:
+    <<: *app
+    build: { context: ./services, dockerfile: ingest_consumer/Dockerfile }
+    image: isp-routing/ingest-consumer:1.0.0
+    environment:
+      <<: [*db-env, *broker-env]
+      BROKER_GROUP: ${BROKER_GROUP:-ingest-consumers}
+      CONSUMER_BATCH_SIZE: ${CONSUMER_BATCH_SIZE:-500}
+    depends_on:
+      master-db: { condition: service_healthy }
+      broker: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-m", "routing_common.runtime", "60"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks: [backend]
+
+  # --------------------------------------------------------- Enricher Worker
+  enricher-worker:
+    <<: *app
+    build: { context: ./services, dockerfile: enricher_worker/Dockerfile }
+    image: isp-routing/enricher-worker:1.0.0
+    environment:
+      <<: *db-env
+      GEOIP_DIR: /data/geoip
+      ENRICH_BATCH_SIZE: ${ENRICH_BATCH_SIZE:-200}
+      ENRICH_MAX_ATTEMPTS: ${ENRICH_MAX_ATTEMPTS:-3}
+      EXTERNAL_LOOKUP_ENABLED: ${EXTERNAL_LOOKUP_ENABLED:-false}
+      EXTERNAL_LOOKUP_URL: ${EXTERNAL_LOOKUP_URL:-http://ip-api.com/json/{ip}?fields=status,message,as,asname,org,isp}
+      EXTERNAL_LOOKUP_RATE_PER_MIN: ${EXTERNAL_LOOKUP_RATE_PER_MIN:-40}
+      EXTERNAL_LOOKUP_MAX_RETRIES: ${EXTERNAL_LOOKUP_MAX_RETRIES:-3}
+    volumes:
+      - ${GEOIP_DIR_HOST:-./data/geoip}:/data/geoip:ro
+    depends_on:
+      master-db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-m", "routing_common.runtime", "300"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # edge: outbound egress for the optional external lookup fallback only
+    networks: [backend, edge]
+
+  # ---------------------------------------------------------- Route Exporter
+  route-exporter:
+    <<: *app
+    build: { context: ./services, dockerfile: route_exporter/Dockerfile }
+    image: isp-routing/route-exporter:1.0.0
+    # must be able to write the bind-mounted export directory (see README)
+    user: "${EXPORT_UID:-10001}:${EXPORT_GID:-10001}"
+    environment:
+      <<: *db-env
+      EXPORT_DIR: /exports
+      EXPORT_INTERVAL_SECONDS: ${EXPORT_INTERVAL_SECONDS:-60}
+      ROUTE_TTL_HOURS: ${ROUTE_TTL_HOURS:-168}
+      DEFAULT_ISP: ${DEFAULT_ISP:-isp1}
+    volumes:
+      - ${EXPORT_DIR_HOST:-./exports}:/exports
+    depends_on:
+      master-db: { condition: service_healthy }
+    healthcheck:
+      # healthy while an export cycle finished within the last 3 intervals (+60s)
+      test: ["CMD-SHELL", "python -m routing_common.runtime $$(( $${EXPORT_INTERVAL_SECONDS%.*} * 3 + 60 ))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    networks: [backend]
+
+  # ---------------------------------------- Sample Host Collector (optional)
+  #   docker compose --profile collector up -d host-collector
+  host-collector:
+    profiles: [collector]
+    build: { context: ./collectors }
+    image: isp-routing/host-collector:1.0.0
+    restart: unless-stopped
+    network_mode: host          # observe the host's own connection table
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      INGEST_ENDPOINT: http://127.0.0.1:${INGEST_PORT:-8080}
+      INGEST_API_TOKEN: ${INGEST_API_TOKEN:-}
+      COLLECTOR_SOURCE: ${COLLECTOR_SOURCE:-proc}
+      COLLECTOR_INTERVAL: ${COLLECTOR_INTERVAL:-30}
+    depends_on:
+      ingest-api: { condition: service_healthy }
+
+networks:
+  backend:          # db, broker and workers: no route to the outside world
+    driver: bridge
+    internal: true
+  edge:             # published Ingest Endpoint + enricher egress
+    driver: bridge
+
+volumes:
+  pgdata:
+  brokerdata:
