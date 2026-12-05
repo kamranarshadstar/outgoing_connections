@@ -27,7 +27,7 @@ why each destination goes where it does.
          │                                       └────────┬────────┘  │
          │                ┌─────────────────┐             │           │
          └────────────────│ web-ui          │─────────────┼───────────┘
-                          │ 127.0.0.1:8081  │             ▼
+                          │ :8081 (LAN)     │             ▼
                           └─────────────────┘   ./exports/ routes.json · routes.csv
                                                            status.json · isp/<isp>.txt
 ```
@@ -92,7 +92,7 @@ tests/                    # unit tests (rules, filters, parsing, updater)
     * `ingest-api`, for the single published port
     * `enricher-worker`, for the optional external lookup
     * `geoip-updater`, which is **only** on `edge` and cannot reach the database or broker
-    * `web-ui`, published on **127.0.0.1:8081 only** by default
+    * `web-ui`, published on port **8081** on all interfaces by default
   * A tiny `control` volume lets the UI's "Check for updates now" button signal
     `geoip-updater` without either of them gaining any other access.
   * `master-db` and `broker` are never published unless you add `compose.debug.yaml`.
@@ -287,7 +287,8 @@ docker compose exec -T master-db sh -c 'for f in /docker-entrypoint-initdb.d/*.s
 
 ### 6. Open the Web UI
 
-Browse to **http://127.0.0.1:8081** on the Docker host and sign in as
+Browse to **http://<docker-host>:8081** from any machine on your network
+(or `http://127.0.0.1:8081` on the host itself) and sign in as
 `UI_USERNAME` (default `admin`) with `UI_ADMIN_PASSWORD` from `.env`.
 
 | Page | What you can do |
@@ -305,16 +306,13 @@ listens, waits about a second to group a burst of edits into one export, then
 re-resolves and rewrites the files. **Apply now** sends the same notification
 by hand.
 
-**Reaching the UI from another machine.** It listens on 127.0.0.1 by default.
-The simplest safe option is an SSH tunnel:
-
-```bash
-ssh -L 8081:127.0.0.1:8081 user@docker-host
-```
-
-To expose it permanently, put it behind an HTTPS reverse proxy (Caddy, nginx,
-Traefik), set `UI_BIND=0.0.0.0` (or bind it to the proxy's network), and set
-`UI_COOKIE_SECURE=true`. Don't serve it over plain HTTP on an untrusted network.
+**Network access.** The UI listens on all interfaces (`UI_BIND=0.0.0.0`), so
+anyone who can reach the host on port 8081 sees the login page. Use a strong
+`UI_ADMIN_PASSWORD`, and limit the port to trusted subnets with the host
+firewall. Traffic is plain HTTP, so on an untrusted network put the UI behind
+an HTTPS reverse proxy (Caddy, nginx, Traefik) and set `UI_COOKIE_SECURE=true`.
+To allow the Docker host only, set `UI_BIND=127.0.0.1` (then use an SSH tunnel:
+`ssh -L 8081:127.0.0.1:8081 user@docker-host`).
 
 UI security:
 

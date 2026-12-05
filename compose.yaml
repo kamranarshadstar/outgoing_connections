@@ -227,8 +227,8 @@ services:
       - ./config/geoip-sources.json:/config/geoip-sources.json:ro
       - control:/control
     ports:
-      # loopback by default; set UI_BIND=0.0.0.0 (ideally behind HTTPS) to expose it
-      - "${UI_BIND:-127.0.0.1}:${UI_PORT:-8081}:8000"
+      # all interfaces by default; set UI_BIND=127.0.0.1 for host-only access
+      - "${UI_BIND:-0.0.0.0}:${UI_PORT:-8081}:8000"
     depends_on:
       master-db: { condition: service_healthy }
     healthcheck:
