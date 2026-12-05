@@ -42,7 +42,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./db/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
@@ -51,6 +50,25 @@ services:
       start_period: 20s
     networks: [backend]
     shm_size: 128mb
+
+  # Applies new db/migrations/*.sql on every `up` (existing volumes included),
+  # then exits; services that use the database wait for it to finish.
+  db-migrate:
+    image: postgres:17.2-alpine
+    restart: "no"
+    user: "70:70"
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    entrypoint: ["/bin/sh", "/migrate.sh"]
+    environment:
+      <<: *db-env
+    volumes:
+      - ./db/migrate.sh:/migrate.sh:ro
+      - ./db/migrations:/migrations:ro
+    depends_on:
+      master-db: { condition: service_healthy }
+    networks: [backend]
 
   # ---------------------------------------------------------- Message Broker
   broker:
@@ -110,6 +128,7 @@ services:
       CONSUMER_BATCH_SIZE: ${CONSUMER_BATCH_SIZE:-500}
     depends_on:
       master-db: { condition: service_healthy }
+      db-migrate: { condition: service_completed_successfully }
       broker: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "python", "-m", "routing_common.runtime", "60"]
@@ -167,6 +186,7 @@ services:
       - ${GEOIP_DIR_HOST:-./data/geoip}:/data/geoip:ro
     depends_on:
       master-db: { condition: service_healthy }
+      db-migrate: { condition: service_completed_successfully }
       # rows stay pending until the first databases exist (ENRICH_REQUIRE_DATABASES)
       geoip-updater: { condition: service_started }
     healthcheck:
@@ -195,6 +215,7 @@ services:
       - ${EXPORT_DIR_HOST:-./exports}:/exports
     depends_on:
       master-db: { condition: service_healthy }
+      db-migrate: { condition: service_completed_successfully }
     healthcheck:
       # healthy while an export cycle finished within the last 3 intervals (+60s)
       test: ["CMD-SHELL", "python -m routing_common.runtime $$(( $${EXPORT_INTERVAL_SECONDS%.*} * 3 + 60 ))"]
@@ -231,6 +252,7 @@ services:
       - "${UI_BIND:-0.0.0.0}:${UI_PORT:-8081}:8000"
     depends_on:
       master-db: { condition: service_healthy }
+      db-migrate: { condition: service_completed_successfully }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"]
       interval: 15s

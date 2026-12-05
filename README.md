@@ -52,7 +52,7 @@ compose.yaml              # main stack
 compose.debug.yaml        # optional: expose master-db/broker on 127.0.0.1
 .env.example
 config/geoip-sources.json # which .mmdb databases geoip-updater keeps current
-db/migrations/            # mounted into /docker-entrypoint-initdb.d
+db/migrations/            # applied in order by the db-migrate service
   001_schema.sql
   002_seed_rules.sql
   003_geo_country.sql     # country_code, enriched_at, `country` rules
@@ -267,8 +267,15 @@ docker compose up -d --build
 docker compose ps
 ```
 
-All eight services should report `(healthy)` within about 30–60 s. The schema
-and seed rules are applied automatically the first time `pgdata` is initialised.
+All eight long-running services should report `(healthy)` within about
+30–60 s. The one-shot `db-migrate` service runs first and then exits with
+`Exited (0)`; that is expected. It applies every `db/migrations/*.sql` file the
+database hasn't seen yet and records it in `schema_migrations`, on a fresh
+volume and on every later `docker compose up`. **Upgrading is therefore just
+`git pull`, then `docker compose up -d --build`**: new migrations are applied
+before the other services start. Seed rules are inserted only once, so rules
+you delete or change stay that way.
+
 The first GeoIP download (about 25 MB for the City database) finishes a few
 seconds after `geoip-updater` starts. To watch it:
 
@@ -276,13 +283,10 @@ seconds after `geoip-updater` starts. To watch it:
 docker compose logs -f geoip-updater
 ```
 
-To re-apply the migrations to an existing volume, run the command below. The
-migrations are idempotent. This is also the **upgrade step** for an install
-created before `003_geo_country.sql` or `004_web_ui.sql` existed.
-
+To see what the migration step did:
 
 ```bash
-docker compose exec -T master-db sh -c 'for f in /docker-entrypoint-initdb.d/*.sql; do psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f "$f"; done'
+docker compose logs db-migrate
 ```
 
 ### 6. Open the Web UI
