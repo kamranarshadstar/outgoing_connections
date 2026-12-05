@@ -4,29 +4,32 @@ A vendor-neutral system that collects the internet destinations your hosts and
 gateways talk to, and adds country, ASN and organisation data from local GeoIP
 databases. It keeps those databases up to date on its own schedule, picks a
 preferred ISP for each destination from **Routing Rules**, and exports plain
-route lists that any firewall can use.
+route lists that any firewall can use. A **Web UI** manages the rules and shows
+why each destination goes where it does.
 
 ```
  Host Collectors / Edge Collectors
-            │  POST /v1/events  (destination_ip, domain?, timestamp)
-            ▼
- ┌──────────────────┐   XADD    ┌──────────────┐  XREADGROUP  ┌──────────────────┐
- │ ingest-api       │──────────▶│ broker       │─────────────▶│ ingest-consumer  │
- │ Ingest Endpoint  │           │ Message      │              │ Ingest Consumer  │
- │ (only exposed    │           │ Broker       │              └────────┬─────────┘
- │  port :8080)     │           │ Redis Streams│                       │ upsert
- └──────────────────┘           └──────────────┘                       ▼
-                                                              ┌──────────────────┐
- npm: wp-statistics/geo ┐                                     │ master-db        │
- DB-IP ASN Lite (monthly)┼▶ geoip-updater ─▶ ./data/geoip ─ro─▶ enricher-worker ─▶│ Target Store     │
- (MaxMind, optional)    ┘   scheduled, verified,   *.mmdb      pending → active   │ (master_db)      │
-                            atomic swap                        re-enrich on update└────────┬─────────┘
-                                                                                           │
-                                     route-exporter ◀──────────────────────────────────────┘
-                                     Route Exporter: stale expiry, rule resolution
-                                            │
-                                            ▼
-                                     ./exports/  routes.json · routes.csv · isp/<isp>.txt
+        │  POST /v1/events (destination_ip, domain?, timestamp)
+        ▼
+ ┌──────────────┐  XADD   ┌──────────────┐ XREADGROUP ┌─────────────────┐
+ │ ingest-api   │────────▶│ broker       │───────────▶│ ingest-consumer │
+ │ :8080 (only  │         │ Redis Streams│            └────────┬────────┘
+ │ public port) │         └──────────────┘                     │ upsert
+ └──────────────┘                                              ▼
+ ┌───────────────┐  ./data/geoip  ┌─────────────────┐  ┌─────────────────┐
+ │ geoip-updater │──── *.mmdb ───▶│ enricher-worker │─▶│ master-db       │
+ │ wp-statistics │  (scheduled,   │ pending→active, │  │ master_db       │
+ │ /geo + DB-IP  │   verified)    │ re-enrich       │  └──┬───────────▲──┘
+ └───────▲───────┘                └─────────────────┘     │ NOTIFY    │ rules,
+         │ "check now"                                    ▼           │ category
+         │                                       ┌─────────────────┐  │
+         │                                       │ route-exporter  │  │
+         │                                       └────────┬────────┘  │
+         │                ┌─────────────────┐             │           │
+         └────────────────│ web-ui          │─────────────┼───────────┘
+                          │ 127.0.0.1:8081  │             ▼
+                          └─────────────────┘   ./exports/ routes.json · routes.csv
+                                                           status.json · isp/<isp>.txt
 ```
 
 | Term | Container | Responsibility |
@@ -39,7 +42,8 @@ route lists that any firewall can use.
 | GeoIP Updater | `geoip-updater` | Downloads the [wp-statistics/geo](https://github.com/wp-statistics/geo) City database and an ASN database on a schedule, verifies them, and swaps them into `./data/geoip` |
 | Enricher Worker | `enricher-worker` | `pending` → `active`: country, ASN and org from local `.mmdb`, optional rate-limited external lookup. Re-enriches rows after a database update. **Never sets `category`** |
 | Routing Rules | table `routing_rules` | `ip` / `domain` / `asn` / `org` / `category` / `country` / `default` → `target_isp` |
-| Route Exporter | `route-exporter` | Marks expired rows `stale`, resolves rules, updates `target_isp`, writes the export files |
+| Route Exporter | `route-exporter` | Marks expired rows `stale`, resolves rules, updates `target_isp`, writes the export files. Runs on its interval and within seconds of any rule change |
+| Web UI | `web-ui` | Manage Routing Rules, search destinations, set categories, test rules, see health and GeoIP status, **Apply now** |
 
 ## Project layout
 
@@ -52,13 +56,15 @@ db/migrations/            # mounted into /docker-entrypoint-initdb.d
   001_schema.sql
   002_seed_rules.sql
   003_geo_country.sql     # country_code, enriched_at, `country` rules
+  004_web_ui.sql          # rules.updated_at + NOTIFY triggers for instant export
 services/                 # build context for all service images
-  common/routing_common/  # shared helpers (config, IP filtering, heartbeat)
+  common/routing_common/  # shared: config, IP filtering, heartbeat, rule engine, GeoIP lookups
   ingest_api/             # FastAPI Ingest Endpoint
   ingest_consumer/
   geoip_updater/          # scheduled .mmdb downloader
+  web_ui/                 # FastAPI + Jinja2 admin UI (templates/, static/)
   enricher_worker/
-  route_exporter/         # exporter.py + resolver.py (pure rule engine)
+  route_exporter/
 collectors/               # stdlib-only Host/Edge Collector + Dockerfile
 data/geoip/               # bind mount: written by geoip-updater, read-only for the enricher
   wp-statistics/geo/
@@ -86,6 +92,9 @@ tests/                    # unit tests (rules, filters, parsing, updater)
     * `ingest-api`, for the single published port
     * `enricher-worker`, for the optional external lookup
     * `geoip-updater`, which is **only** on `edge` and cannot reach the database or broker
+    * `web-ui`, published on **127.0.0.1:8081 only** by default
+  * A tiny `control` volume lets the UI's "Check for updates now" button signal
+    `geoip-updater` without either of them gaining any other access.
   * `master-db` and `broker` are never published unless you add `compose.debug.yaml`.
 * The application images use multi-stage builds: dependencies are built into a
   virtualenv and only that virtualenv is copied into the runtime stage.
@@ -114,6 +123,8 @@ to them with `${NAME}`, so each secret is set in exactly one place:
 AUTH_TOKEN=...          # collectors' bearer token
 DB_PASSWORD=...
 BROKER_PASSWORD=...
+UI_ADMIN_PASSWORD=...   # Web UI login (min 12 chars)
+UI_SESSION_KEY=...      # Web UI cookie signing key (min 32 chars)
 MAXMIND_ID=             # optional
 MAXMIND_KEY=            # optional
 
@@ -123,12 +134,20 @@ REDIS_PASSWORD=${BROKER_PASSWORD}
 INGEST_API_TOKEN=${AUTH_TOKEN}
 MAXMIND_ACCOUNT_ID=${MAXMIND_ID}
 MAXMIND_LICENSE_KEY=${MAXMIND_KEY}
+UI_PASSWORD=${UI_ADMIN_PASSWORD}
+UI_SESSION_SECRET=${UI_SESSION_KEY}
 ```
 
-Generate the three secrets in one go:
+Generate all five secrets in one go:
 
 ```bash
-sed -i -e "s/^AUTH_TOKEN=.*/AUTH_TOKEN=$(openssl rand -hex 24)/" -e "s/^DB_PASSWORD=.*/DB_PASSWORD=$(openssl rand -hex 24)/" -e "s/^BROKER_PASSWORD=.*/BROKER_PASSWORD=$(openssl rand -hex 24)/" .env
+sed -i -e "s/^AUTH_TOKEN=.*/AUTH_TOKEN=$(openssl rand -hex 24)/" -e "s/^DB_PASSWORD=.*/DB_PASSWORD=$(openssl rand -hex 24)/" -e "s/^BROKER_PASSWORD=.*/BROKER_PASSWORD=$(openssl rand -hex 24)/" -e "s/^UI_ADMIN_PASSWORD=.*/UI_ADMIN_PASSWORD=$(openssl rand -hex 16)/" -e "s/^UI_SESSION_KEY=.*/UI_SESSION_KEY=$(openssl rand -hex 32)/" .env
+```
+
+Your Web UI password is then:
+
+```bash
+grep ^UI_ADMIN_PASSWORD= .env
 ```
 
 ```bash
@@ -248,7 +267,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-All seven services should report `(healthy)` within about 30–60 s. The schema
+All eight services should report `(healthy)` within about 30–60 s. The schema
 and seed rules are applied automatically the first time `pgdata` is initialised.
 The first GeoIP download (about 25 MB for the City database) finishes a few
 seconds after `geoip-updater` starts. To watch it:
@@ -259,14 +278,59 @@ docker compose logs -f geoip-updater
 
 To re-apply the migrations to an existing volume, run the command below. The
 migrations are idempotent. This is also the **upgrade step** for an install
-created before `003_geo_country.sql` existed.
+created before `003_geo_country.sql` or `004_web_ui.sql` existed.
 
 
 ```bash
 docker compose exec -T master-db sh -c 'for f in /docker-entrypoint-initdb.d/*.sql; do psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f "$f"; done'
 ```
 
-### 6. Run collectors
+### 6. Open the Web UI
+
+Browse to **http://127.0.0.1:8081** on the Docker host and sign in as
+`UI_USERNAME` (default `admin`) with `UI_ADMIN_PASSWORD` from `.env`.
+
+| Page | What you can do |
+|---|---|
+| **Dashboard** | See health (ingest, enricher backlog, exporter, GeoIP), routes per ISP with download links, the last export, and every GeoIP source's version, build date and errors. Use **Apply now** and **Check for updates now** |
+| **Routing Rules** | Add, edit, enable or disable, and delete rules. Values are validated and normalised (`de` → `DE`, `AS15169` → `15169`, `*.Example.com.` → `example.com`), and duplicates are refused. Each rule shows how many routes it decided in the last export |
+| **Destinations** | Search by IP, CIDR, domain, org, AS number, country or category, and filter by status or ISP. A row whose ISP changes with the current rules shows a `→ ispN` badge until the next export |
+| **Destination detail** | See all metadata, a **"Why this ISP?"** trace across every precedence level, and set the destination's `category` |
+| **Rule tester** | Enter any IP (plus optional domain, ASN, org, category, country) to see which ISP it would get and why. **Look up & test** fills empty fields from the stored row, or from the local GeoIP databases for an IP not seen yet. Nothing is saved |
+
+Rule changes take effect **within seconds**. Database triggers send
+`NOTIFY route_export` on any change to `routing_rules`, or to a destination's
+category, whether it came from the UI or from `psql`. The Route Exporter
+listens, waits about a second to group a burst of edits into one export, then
+re-resolves and rewrites the files. **Apply now** sends the same notification
+by hand.
+
+**Reaching the UI from another machine.** It listens on 127.0.0.1 by default.
+The simplest safe option is an SSH tunnel:
+
+```bash
+ssh -L 8081:127.0.0.1:8081 user@docker-host
+```
+
+To expose it permanently, put it behind an HTTPS reverse proxy (Caddy, nginx,
+Traefik), set `UI_BIND=0.0.0.0` (or bind it to the proxy's network), and set
+`UI_COOKIE_SECURE=true`. Don't serve it over plain HTTP on an untrusted network.
+
+UI security:
+
+* Single admin account. The password is compared in constant time.
+* After 5 failed logins from one address, that address is locked out for 5 minutes.
+* The session cookie is signed, `HttpOnly` and `SameSite=Strict`, expires after
+  `UI_SESSION_HOURS`, and is replaced on every login.
+* Every form carries a CSRF token.
+* Strict Content-Security-Policy: no inline scripts and no third-party assets.
+  The page also cannot be framed.
+* Export downloads are restricted to `routes.json`, `routes.csv`, `status.json`
+  and `isp/*.txt`.
+* The container runs non-root with a read-only filesystem. It mounts exports
+  and GeoIP files read-only. It has **no Docker socket** and no access to the broker.
+
+### 7. Run collectors
 
 **Host Collector** on a Linux host. It needs only Python 3.9+ and no packages:
 
@@ -521,6 +585,7 @@ never reads a half-written file. Only `active` rows are exported.
 |---|---|
 | `routes.json` | `generated_at`, per-ISP counts, and every route with its metadata (including `country_code`) and the rule that matched it (`match_type`, `match_value`, `matched_rule_id`) |
 | `routes.csv` | the same data as a flat table |
+| `status.json` | summary of the last cycle (time, trigger, counts, routes per rule), used by the Web UI |
 | `isp/<isp>.txt` | one prefix per line (`/32` or `/128`) with a `#` header. An ISP whose routes all disappear gets an empty list rather than a stale one |
 
 Example uses of `isp/<isp>.txt`:
@@ -558,7 +623,9 @@ is for non-commercial use only.
 |---|---|
 | Expose db/broker on localhost for debugging | `docker compose -f compose.yaml -f compose.debug.yaml up -d` |
 | psql shell | `docker compose exec master-db psql -U "$POSTGRES_USER" -d master_db` |
-| Force a GeoIP update now | `docker compose run --rm geoip-updater --once` |
+| Force a GeoIP update now | Web UI **Check for updates now**, or `docker compose run --rm geoip-updater --once` |
+| Force an export now | Web UI **Apply now**, or `docker compose exec -T master-db psql -U "$POSTGRES_USER" -d master_db -c "NOTIFY route_export"` |
+| Change the Web UI password | edit `UI_ADMIN_PASSWORD` in `.env`, then `docker compose up -d web-ui` |
 | Change the GeoIP sources | edit `config/geoip-sources.json`, then `docker compose restart geoip-updater` |
 | Scale consumers | `docker compose up -d --scale ingest-consumer=3` |
 | Back up `master_db` | `docker compose exec -T master-db pg_dump -U "$POSTGRES_USER" -Fc master_db > master_db.dump` |

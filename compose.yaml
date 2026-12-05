@@ -3,6 +3,7 @@
 #   geoip-updater -> ./data/geoip (scheduled wp-statistics/geo + ASN .mmdb downloads)
 #   master-db  -> enricher-worker (pending -> active, re-enrich on db update)
 #   master-db  -> route-exporter  (stale expiry, rule resolution, file export)
+#   web-ui     -> manage Routing Rules, inspect destinations, Apply now
 name: isp-routing
 
 x-app: &app
@@ -138,6 +139,7 @@ services:
     volumes:
       - ${GEOIP_DIR_HOST:-./data/geoip}:/data/geoip
       - ./config/geoip-sources.json:/config/geoip-sources.json:ro
+      - control:/control       # Web UI "Check for updates now" requests
     healthcheck:
       test: ["CMD", "python", "-m", "routing_common.runtime", "300"]
       interval: 30s
@@ -202,6 +204,41 @@ services:
       start_period: 60s
     networks: [backend]
 
+  # ------------------------------------------------------------------ Web UI
+  web-ui:
+    <<: *app
+    build: { context: ./services, dockerfile: web_ui/Dockerfile }
+    image: isp-routing/web-ui:1.0.0
+    environment:
+      <<: *db-env
+      UI_USERNAME: ${UI_USERNAME:-admin}
+      UI_PASSWORD: ${UI_PASSWORD:?set UI_PASSWORD in .env}
+      UI_SESSION_SECRET: ${UI_SESSION_SECRET:?set UI_SESSION_SECRET in .env}
+      UI_COOKIE_SECURE: ${UI_COOKIE_SECURE:-false}
+      UI_SESSION_HOURS: ${UI_SESSION_HOURS:-8}
+      DEFAULT_ISP: ${DEFAULT_ISP:-isp1}
+      EXPORT_INTERVAL_SECONDS: ${EXPORT_INTERVAL_SECONDS:-60}
+      EXPORT_DIR: /exports
+      GEOIP_DIR: /data/geoip
+      GEOIP_SOURCES_FILE: /config/geoip-sources.json
+    volumes:
+      - ${EXPORT_DIR_HOST:-./exports}:/exports:ro
+      - ${GEOIP_DIR_HOST:-./data/geoip}:/data/geoip:ro
+      - ./config/geoip-sources.json:/config/geoip-sources.json:ro
+      - control:/control
+    ports:
+      # loopback by default; set UI_BIND=0.0.0.0 (ideally behind HTTPS) to expose it
+      - "${UI_BIND:-127.0.0.1}:${UI_PORT:-8081}:8000"
+    depends_on:
+      master-db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks: [backend, edge]
+
   # ---------------------------------------- Sample Host Collector (optional)
   #   docker compose --profile collector up -d host-collector
   host-collector:
@@ -231,3 +268,4 @@ networks:
 volumes:
   pgdata:
   brokerdata:
+  control:          # tiny shared volume: Web UI -> geoip-updater requests

@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Dashboard</h1>
+  <form method="post" action="/apply">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="next" value="/">
+    <button class="btn primary" type="submit">Apply now</button>
+  </form>
+</div>
+
+{% if pending_changes %}
+<div class="flash warn">Routing Rules changed after the last export. The exporter normally picks this up within seconds; use <strong>Apply now</strong> to force it.</div>
+{% endif %}
+
+<section class="health">
+  {% for level, name, detail in health %}
+  <div class="health-item {{ level }}">
+    <span class="dot" aria-hidden="true"></span>
+    <div><strong>{{ name }}</strong><span class="muted">{{ detail }}</span></div>
+  </div>
+  {% endfor %}
+</section>
+
+<section class="stats">
+  <div class="stat"><span class="stat-label">Active destinations</span><span class="stat-value">{{ "{:,}".format(active) }}</span></div>
+  <div class="stat"><span class="stat-label">Pending enrichment</span><span class="stat-value">{{ "{:,}".format(counts.get('pending', 0)) }}</span></div>
+  <div class="stat"><span class="stat-label">Stale (not seen within TTL)</span><span class="stat-value">{{ "{:,}".format(counts.get('stale', 0)) }}</span></div>
+  <div class="stat"><span class="stat-label">Rules enabled</span><span class="stat-value">{{ rules.enabled }}<span class="stat-of"> / {{ rules.total }}</span></span></div>
+</section>
+
+<div class="grid-2">
+  <section class="card">
+    <h2>Routes per ISP</h2>
+    {% if isps %}
+    <table class="bars">
+      {% set top = isps[0].n %}
+      {% for r in isps %}
+      <tr>
+        <th scope="row"><a href="/destinations?status=active&isp={{ r.isp|urlencode }}">{{ r.isp }}</a></th>
+        <td class="bar-cell"><progress max="{{ top }}" value="{{ r.n }}" aria-label="{{ r.isp }} share">{{ r.n }}</progress></td>
+        <td class="num">{{ "{:,}".format(r.n) }}</td>
+        <td>{% if r.isp != '(unassigned)' %}<a class="small" href="/exports/isp/{{ r.isp }}.txt">list</a>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}
+    <p class="muted">No active destinations yet. Point a collector at the Ingest Endpoint.</p>
+    {% endif %}
+    <p class="muted small">Enrichment coverage:
+      {% if active %}{{ (100 * act.with_country / active)|round|int }}% with country,
+      {{ (100 * act.with_asn / active)|round|int }}% with ASN{% else %}n/a{% endif %}</p>
+  </section>
+
+  <section class="card">
+    <h2>Last export</h2>
+    {% if export %}
+    <dl class="kv">
+      <dt>Written</dt><dd>{{ export_at|ago }} <span class="muted">({{ export.trigger }})</span></dd>
+      <dt>Routes exported</dt><dd>{{ "{:,}".format(export.routes) }}</dd>
+      <dt>target_isp changed</dt><dd>{{ export.target_isp_updated }}</dd>
+      <dt>Marked stale</dt><dd>{{ export.stale_marked }}</dd>
+      <dt>Duration</dt><dd>{{ export.duration_ms }} ms</dd>
+      <dt>Schedule</dt><dd>every {{ export.interval_seconds|int }} s, TTL {{ export.ttl_hours|int }} h</dd>
+    </dl>
+    <p class="downloads">
+      <a class="btn small" href="/exports/routes.json">routes.json</a>
+      <a class="btn small" href="/exports/routes.csv">routes.csv</a>
+    </p>
+    {% else %}
+    <p class="muted">The Route Exporter has not written an export yet.</p>
+    {% endif %}
+  </section>
+</div>
+
+<section class="card">
+  <div class="card-head">
+    <h2>GeoIP databases</h2>
+    <form method="post" action="/geoip/check">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="btn small" type="submit" {% if geoip_requested %}disabled{% endif %}>
+        {% if geoip_requested %}Update requested…{% else %}Check for updates now{% endif %}</button>
+    </form>
+  </div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Source</th><th>File</th><th>Version</th><th>Built</th><th>Last check</th><th>Status</th></tr></thead>
+    <tbody>
+    {% for g in geo %}
+    <tr class="{% if not g.enabled %}muted{% endif %}">
+      <td>{{ g.name }}</td>
+      <td><code>{{ g.dest }}</code></td>
+      <td>{{ g.version or "—" }}</td>
+      <td>{% if g.built %}{{ g.built }} <span class="muted">({{ g.age_days }} d)</span>{% else %}—{% endif %}</td>
+      <td>{{ g.checked_at|ago if g.checked_at else "—" }}</td>
+      <td>
+        {% if not g.enabled %}<span class="badge off">disabled</span>
+        {% elif g.health == 'ok' %}<span class="badge ok">current</span>
+        {% elif g.health == 'bad' %}<span class="badge bad">missing</span>
+        {% else %}<span class="badge warn">{% if g.error %}update failed{% else %}outdated{% endif %}</span>{% endif %}
+        {% if g.error %}<div class="error-text small" title="{{ g.error }}">{{ g.error|truncate(90) }}</div>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <p class="muted small">Sources are configured in <code>config/geoip-sources.json</code>. Rows are re-enriched automatically after an update.</p>
+</section>
+{% endblock %}

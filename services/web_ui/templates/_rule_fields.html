@@ -1,0 +1,24 @@
+{# shared add/edit fields; expects `form` and `isps` #}
+<div class="rule-fields">
+  <label>Match type
+    <select name="match_type" data-help-target="value-help" required>
+      {% for t in PRECEDENCE %}
+      <option value="{{ t }}" data-help="{{ MATCH_HELP[t] }}" {% if form.match_type == t %}selected{% endif %}>{{ t }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="grow">Match value
+    <input name="match_value" value="{{ form.match_value }}" required maxlength="200" autocomplete="off">
+    <span class="hint" id="value-help">{{ MATCH_HELP.get(form.match_type, '') }}</span>
+  </label>
+  <label>Target ISP
+    <input name="target_isp" value="{{ form.target_isp }}" list="isp-list" required maxlength="64"
+           pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" autocomplete="off">
+    <datalist id="isp-list">{% for i in isps %}<option value="{{ i }}">{% endfor %}</datalist>
+  </label>
+  <label class="narrow">Priority
+    <input name="priority" type="number" min="0" max="1000000" value="{{ form.priority }}" required>
+    <span class="hint">lower wins</span>
+  </label>
+  <label class="check"><input type="checkbox" name="enabled" value="1" {% if form.enabled %}checked{% endif %}> Enabled</label>
+</div>

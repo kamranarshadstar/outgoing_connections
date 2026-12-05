@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Edit rule #{{ rule.id }}{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/rules">Routing Rules</a> › Rule #{{ rule.id }}</p>
+<h1>Edit rule #{{ rule.id }}</h1>
+<section class="card">
+  {% if error %}<div class="flash bad" role="alert">{{ error }}</div>{% endif %}
+  <form method="post" action="/rules/{{ rule.id }}" class="rule-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% include "_rule_fields.html" %}
+    <div class="form-actions">
+      <button class="btn primary" type="submit">Save</button>
+      <a class="btn ghost" href="/rules">Cancel</a>
+    </div>
+  </form>
+  <p class="muted small">Created {{ rule.created_at|ago }} · last changed {{ rule.updated_at|ago }}</p>
+</section>
+{% endblock %}

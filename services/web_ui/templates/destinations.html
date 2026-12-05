@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Destinations{% endblock %}
+{% block content %}
+<div class="page-head"><h1>Destinations</h1><span class="muted">{{ "{:,}".format(total) }} found</span></div>
+
+<form method="get" action="/destinations" class="filters card">
+  <input type="search" name="q" value="{{ q }}" placeholder="IP, CIDR, domain, org, AS number, country code or category"
+         aria-label="Search destinations" class="grow">
+  <select name="status" aria-label="Status">
+    <option value="">Any status</option>
+    {% for s in ('active', 'pending', 'stale') %}<option value="{{ s }}" {% if status == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+  </select>
+  <select name="isp" aria-label="Target ISP">
+    <option value="">Any ISP</option>
+    <option value="(unassigned)" {% if isp == '(unassigned)' %}selected{% endif %}>(unassigned)</option>
+    {% for i in isps %}<option value="{{ i }}" {% if isp == i %}selected{% endif %}>{{ i }}</option>{% endfor %}
+  </select>
+  <input type="hidden" name="sort" value="{{ sort }}">
+  <button class="btn" type="submit">Search</button>
+  {% if q or status or isp %}<a class="small" href="/destinations">Clear</a>{% endif %}
+</form>
+
+<section class="card">
+  <div class="table-wrap">
+  <table class="dest">
+    <thead><tr>
+      <th><a href="{{ sort_url('ip') }}" {% if sort == 'ip' %}aria-sort="ascending"{% endif %}>Destination IP</a></th>
+      <th>Domain</th><th>Country</th><th>ASN / Organisation</th><th>Category</th>
+      <th><a href="{{ sort_url('isp') }}" {% if sort == 'isp' %}aria-sort="ascending"{% endif %}>Target ISP</a></th>
+      <th>Status</th>
+      <th class="num"><a href="{{ sort_url('hits') }}" {% if sort == 'hits' %}aria-sort="descending"{% endif %}>Hits</a></th>
+      <th><a href="{{ sort_url('last_seen') }}" {% if sort == 'last_seen' %}aria-sort="descending"{% endif %}>Last seen</a></th>
+    </tr></thead>
+    <tbody>
+    {% for d in rows %}
+    <tr>
+      <td><a href="/destinations/{{ d.id }}"><code>{{ d.ip }}</code></a></td>
+      <td>{{ d.domain or "" }}</td>
+      <td>{{ d.country_code or "" }}</td>
+      <td>{% if d.asn %}<span class="muted">AS{{ d.asn }}</span> {% endif %}{{ d.org_name or "" }}</td>
+      <td>{{ d.category or "" }}</td>
+      <td>
+        <strong>{{ d.target_isp or "—" }}</strong>
+        {% if d.live and d.live.target_isp != d.target_isp %}
+          <span class="badge warn" title="Current rules route this to {{ d.live.target_isp }}; applied on the next export">→ {{ d.live.target_isp }}</span>
+        {% elif d.live %}<span class="chip t-{{ d.live.match_type }} small">{{ d.live.match_type }}</span>{% endif %}
+      </td>
+      <td><span class="badge {{ {'active': 'ok', 'pending': 'warn', 'stale': 'off'}[d.status] }}">{{ d.status }}</span></td>
+      <td class="num">{{ "{:,}".format(d.hit_count) }}</td>
+      <td class="muted small">{{ d.last_seen|ago }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="9" class="muted">No destinations match.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% if pages > 1 %}
+  <nav class="pager" aria-label="Pages">
+    {% if page > 1 %}<a class="btn small" href="{{ page_url(page - 1) }}">‹ Previous</a>{% endif %}
+    <span class="muted">Page {{ page }} of {{ pages }}</span>
+    {% if page < pages %}<a class="btn small" href="{{ page_url(page + 1) }}">Next ›</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,22 @@
+{# precedence trace; expects `trace` (list of (type, [Rule])) #}
+{% set ns = namespace(decided=false) %}
+<ol class="trace">
+  {% for t, matched in trace %}
+  {% set winner = (not ns.decided) and matched %}
+  <li class="{% if winner %}winner{% elif matched %}shadowed{% else %}nomatch{% endif %}">
+    <span class="chip t-{{ t }}">{{ t }}</span>
+    {% if matched %}
+      {% for r in matched %}
+      <span class="rule-ref {% if winner and loop.first %}won{% endif %}">
+        <code>{{ r.match_value }}</code> → <strong>{{ r.target_isp }}</strong>
+        <span class="muted small">prio {{ r.priority }}{% if r.id %}, <a href="/rules/{{ r.id }}/edit">#{{ r.id }}</a>{% else %}, DEFAULT_ISP{% endif %}</span>
+      </span>
+      {% endfor %}
+      {% if winner %}<span class="badge ok">decides</span>{% else %}<span class="muted small">overridden by a higher-precedence match</span>{% endif %}
+    {% else %}
+      <span class="muted small">no match</span>
+    {% endif %}
+  </li>
+  {% if matched %}{% set ns.decided = true %}{% endif %}
+  {% endfor %}
+</ol>

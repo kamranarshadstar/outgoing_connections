@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Rule tester{% endblock %}
+{% block content %}
+<h1>Rule tester</h1>
+<p class="muted">See which ISP a destination would use with the current enabled rules, and why. Nothing is saved.</p>
+
+<section class="card">
+  <form method="get" action="/tester" class="tester-form">
+    <label>IP address <input name="ip" value="{{ form.ip }}" required placeholder="8.8.8.8" autocomplete="off"></label>
+    <label>Domain <input name="domain" value="{{ form.domain }}" placeholder="optional"></label>
+    <label>ASN <input name="asn" value="{{ form.asn }}" placeholder="optional"></label>
+    <label>Organisation <input name="org" value="{{ form.org }}" placeholder="optional"></label>
+    <label>Category <input name="category" value="{{ form.category }}" placeholder="optional"></label>
+    <label>Country <input name="country" value="{{ form.country }}" maxlength="2" placeholder="optional"></label>
+    <div class="form-actions">
+      <button class="btn primary" type="submit">Test</button>
+      <button class="btn" type="submit" name="fill" value="1" title="Fill empty fields from the stored destination or the local GeoIP databases">Look up &amp; test</button>
+    </div>
+  </form>
+</section>
+
+{% if error %}<div class="flash bad" role="alert">{{ error }}</div>{% endif %}
+{% if result is not none %}
+<section class="card result">
+  {% if source %}<p class="muted small">{{ source }}</p>{% endif %}
+  {% if result.target_isp %}
+  <p class="verdict"><code>{{ form.ip }}</code> → <strong>{{ result.target_isp }}</strong>
+    <span class="muted">via {{ result.match_type }} rule <code>{{ result.match_value }}</code></span></p>
+  {% else %}
+  <p class="verdict">No rule matches and no default ISP is configured.</p>
+  {% endif %}
+  {% if form.stored_isp is not none and form.stored_isp != result.target_isp %}
+  <p class="flash warn">Currently exported via <strong>{{ form.stored_isp or "—" }}</strong>; this changes on the next export.</p>
+  {% endif %}
+  {% include "_trace.html" %}
+</section>
+{% endif %}
+{% endblock %}

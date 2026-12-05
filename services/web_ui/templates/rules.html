@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Routing Rules{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Routing Rules</h1>
+  <form method="post" action="/apply">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="next" value="/rules">
+    <button class="btn" type="submit">Apply now</button>
+  </form>
+</div>
+
+<p class="precedence">Precedence:
+  {% for t in PRECEDENCE %}<span class="chip t-{{ t }}">{{ t }}</span>{% if not loop.last %}<span class="gt">›</span>{% endif %}{% endfor %}
+  <span class="muted">· within a type the lowest priority wins, then the most specific match. Changes are applied within seconds.</span>
+</p>
+
+<section class="card">
+  <h2>Add a rule</h2>
+  {% if error %}<div class="flash bad" role="alert">{{ error }}</div>{% endif %}
+  <form method="post" action="/rules" class="rule-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% include "_rule_fields.html" %}
+    <button class="btn primary" type="submit">Add rule</button>
+  </form>
+</section>
+
+<section class="card">
+  <form method="get" action="/rules" class="filters">
+    <select name="type" aria-label="Filter by match type">
+      <option value="">All types</option>
+      {% for t in PRECEDENCE %}<option value="{{ t }}" {% if filter_type == t %}selected{% endif %}>{{ t }}</option>{% endfor %}
+    </select>
+    <input type="search" name="q" value="{{ q }}" placeholder="Search value or ISP" aria-label="Search rules">
+    <button class="btn" type="submit">Filter</button>
+    {% if filter_type or q %}<a class="small" href="/rules">Clear</a>{% endif %}
+  </form>
+  <div class="table-wrap">
+  <table class="rules">
+    <thead><tr><th>Type</th><th>Match value</th><th>Target ISP</th><th class="num" title="Routes this rule decided in the last export">Routes</th><th class="num">Priority</th><th>Status</th><th>Updated</th><th class="actions">Actions</th></tr></thead>
+    <tbody>
+    {% for r in rules %}
+    <tr class="{% if not r.enabled %}disabled{% endif %}">
+      <td><span class="chip t-{{ r.match_type }}">{{ r.match_type }}</span></td>
+      <td><code>{{ r.match_value }}</code></td>
+      <td><strong>{{ r.target_isp }}</strong></td>
+      <td class="num">{% if usage.get(r.id) %}{{ "{:,}".format(usage[r.id]) }}{% else %}<span class="muted">0</span>{% endif %}</td>
+      <td class="num">{{ r.priority }}</td>
+      <td>{% if r.enabled %}<span class="badge ok">enabled</span>{% else %}<span class="badge off">disabled</span>{% endif %}</td>
+      <td class="muted small">{{ r.updated_at|ago }}</td>
+      <td class="actions"><div class="row-actions">
+        <a class="btn small" href="/rules/{{ r.id }}/edit">Edit</a>
+        <form method="post" action="/rules/{{ r.id }}/toggle">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="btn small" type="submit">{% if r.enabled %}Disable{% else %}Enable{% endif %}</button>
+        </form>
+        <form method="post" action="/rules/{{ r.id }}/delete" data-confirm="Delete the {{ r.match_type }} rule “{{ r.match_value }}”? This cannot be undone.">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="btn small danger" type="submit">Delete</button>
+        </form>
+      </div></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="8" class="muted">No rules match.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endblock %}

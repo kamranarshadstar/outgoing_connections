@@ -57,6 +57,9 @@ MAX_DOWNLOAD_BYTES = env_int("GEOIP_MAX_DOWNLOAD_MB", 512) * 1024 * 1024
 MAX_MMDB_BYTES = env_int("GEOIP_MAX_MMDB_MB", 1024) * 1024 * 1024
 HTTP_TIMEOUT = env_float("GEOIP_HTTP_TIMEOUT", 60)
 STATE_FILE_NAME = ".geoip-state.json"
+# The Web UI's "Check now" button creates this file on the shared control volume
+TRIGGER_FILE = Path(env_str("GEOIP_TRIGGER_FILE", "/control/geoip-update-request"))
+TRIGGER_POLL_SECONDS = 10
 USER_AGENT = "geoip-updater/1.0"
 
 
@@ -388,6 +391,17 @@ def run_once(root: Path = GEOIP_DIR, sources_file: Path = SOURCES_FILE) -> bool:
     return ok
 
 
+def consume_trigger() -> bool:
+    try:
+        TRIGGER_FILE.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        log.warning("cannot read trigger file %s: %s", TRIGGER_FILE, exc)
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Scheduled .mmdb updater")
     parser.add_argument("--once", action="store_true", help="run a single update pass and exit")
@@ -410,7 +424,10 @@ def main() -> int:
         deadline = time.monotonic() + delay
         while not stopper.stopped and time.monotonic() < deadline:
             heartbeat()  # keep healthcheck green while idle
-            stopper.wait(min(60, max(0, deadline - time.monotonic())))
+            if consume_trigger():
+                log.info("update requested from the Web UI")
+                break
+            stopper.wait(min(TRIGGER_POLL_SECONDS, max(0, deadline - time.monotonic())))
     log.info("shutting down")
     return 0
 

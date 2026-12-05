@@ -1,4 +1,4 @@
-from resolver import Rule, RuleSet
+from routing_common.resolver import Rule, RuleSet
 
 RULES = [
     Rule(1, "default", "*", "isp1", 1000),
@@ -55,3 +55,35 @@ def test_invalid_rules_are_skipped_and_no_default():
                        Rule(4, "country", "USA", "w")])
     assert len(r.invalid) == 4
     assert r.resolve("8.8.8.8", None, None, None, None).target_isp is None
+
+
+def test_explain_agrees_with_resolve():
+    from routing_common.resolver import PRECEDENCE
+    cases = [
+        dict(ip="8.8.8.8", domain="www.google.com", asn=15169, org_name="Google LLC", category="streaming", country_code="US"),
+        dict(ip="8.8.4.4", domain=None, asn=15169, org_name="Google Cloud LLC", category=None, country_code="US"),
+        dict(ip="1.2.3.4", domain="smtp.mail.google.com", asn=None, org_name=None, category=None, country_code=None),
+        dict(ip="1.2.3.4", domain=None, asn=None, org_name=None, category=None, country_code="us"),
+        dict(ip="1.2.3.4", domain=None, asn=None, org_name=None, category=None, country_code=None),
+    ]
+    for c in cases:
+        trace = rs.explain(**c)
+        assert [t for t, _ in trace] == list(PRECEDENCE)
+        first = next((rules[0] for _t, rules in trace if rules), None)
+        assert (first.target_isp if first else None) == rs.resolve(**c).target_isp
+    trace = dict(rs.explain(**cases[0]))
+    assert [r.id for r in trace["ip"]] == [7, 5] and [r.id for r in trace["org"]] == [2]
+
+
+def test_validate_rule():
+    import pytest
+    from routing_common.resolver import validate_rule
+    assert validate_rule("ip", "198.51.100.7/24") == "198.51.100.0/24"
+    assert validate_rule("domain", "*.Example.COM.") == "example.com"
+    assert validate_rule("asn", "as15169") == "15169"
+    assert validate_rule("country", "de") == "DE"
+    assert validate_rule("default", "anything") == "*"
+    assert validate_rule("org", " Google ") == "Google"
+    for t, v in [("ip", "nope"), ("domain", "localhost"), ("asn", "x1"), ("country", "DEU"), ("bogus", "x"), ("org", "")]:
+        with pytest.raises(ValueError):
+            validate_rule(t, v)

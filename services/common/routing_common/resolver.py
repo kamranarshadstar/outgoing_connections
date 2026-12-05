@@ -118,5 +118,71 @@ class RuleSet:
         return Decision(None, None, None, None)
 
 
+    def explain(self, ip: str, domain: str | None, asn: int | None,
+                org_name: str | None, category: str | None,
+                country_code: str | None = None) -> list[tuple[str, list[Rule]]]:
+        """Every matching rule per match_type, in precedence order.
+
+        Within each type the rules are ordered best-first, so the decision is
+        the first rule of the first non-empty type (same result as resolve()).
+        Used by the Web UI's rule tester; resolve() stays the fast path.
+        """
+        addr = ipaddress.ip_address(ip)
+        out: dict[str, list[Rule]] = {t: [] for t in PRECEDENCE}
+        out["ip"] = [r for _k, net, r in self.ip if addr.version == net.version and addr in net]
+        if domain:
+            labels = domain.lower().rstrip(".").split(".")
+            cands = [c for i in range(len(labels)) for c in self.domain.get(".".join(labels[i:]), ())]
+            out["domain"] = [r for _k, r in sorted(cands, key=lambda x: x[0])]
+        if asn is not None:
+            out["asn"] = [r for _k, r in sorted(self.asn.get(asn, ()), key=lambda x: x[0])]
+        if org_name:
+            o = org_name.casefold()
+            out["org"] = [r for _k, needle, r in self.org if needle in o]
+        if category:
+            out["category"] = [r for _k, r in sorted(self.category.get(category.casefold(), ()), key=lambda x: x[0])]
+        if country_code:
+            out["country"] = [r for _k, r in sorted(self.country.get(country_code.upper(), ()), key=lambda x: x[0])]
+        if self.default is not None:
+            out["default"] = [self.default]
+        return [(t, out[t]) for t in PRECEDENCE]
+
+
 def _d(r: Rule) -> Decision:
     return Decision(r.target_isp, r.id or None, r.match_type, r.match_value)
+
+
+def validate_rule(match_type: str, match_value: str) -> str:
+    """Validate and normalise a rule value; raises ValueError with a message."""
+    t = (match_type or "").strip().lower()
+    v = (match_value or "").strip()
+    if t not in PRECEDENCE:
+        raise ValueError(f"unknown match type {match_type!r}")
+    if not v:
+        raise ValueError("match value is required")
+    if t == "ip":
+        try:
+            return str(ipaddress.ip_network(v, strict=False))
+        except ValueError:
+            raise ValueError("must be an IP address or CIDR, e.g. 203.0.113.7 or 198.51.100.0/24") from None
+    if t == "domain":
+        d = v.lower().rstrip(".").removeprefix("*.").lstrip(".")
+        labels = d.split(".")
+        if len(labels) < 2 or not all(lbl and len(lbl) <= 63 and all(c.isalnum() or c == "-" for c in lbl)
+                                      for lbl in labels):
+            raise ValueError("must be a domain such as example.com (sub-domains match too)")
+        return d
+    if t == "asn":
+        n = v.upper().removeprefix("AS")
+        if not n.isdigit() or not 0 < int(n) < 2**32:
+            raise ValueError("must be an AS number such as 15169 or AS15169")
+        return n
+    if t == "country":
+        if len(v) != 2 or not v.isalpha():
+            raise ValueError("must be a 2-letter ISO country code such as DE")
+        return v.upper()
+    if t == "default":
+        return "*"
+    if len(v) > 200:
+        raise ValueError("value is too long")
+    return v  # org / category: free text

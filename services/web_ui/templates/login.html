@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block main_class %}login{% endblock %}
+{% block content %}
+<form method="post" action="/login" class="card login-card">
+  <h1>ISP Routing</h1>
+  <p class="muted">Sign in to manage Routing Rules.</p>
+  {% if error %}<div class="flash bad" role="alert">{{ error }}</div>{% endif %}
+  <input type="hidden" name="next" value="{{ next }}">
+  <label>Username <input name="username" autocomplete="username" required autofocus></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <button class="btn primary" type="submit">Sign in</button>
+</form>
+{% endblock %}

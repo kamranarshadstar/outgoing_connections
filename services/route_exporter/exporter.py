@@ -1,12 +1,15 @@
 """Route Exporter (route-exporter).
 
-Every EXPORT_INTERVAL_SECONDS:
+Every EXPORT_INTERVAL_SECONDS, and within seconds of a Routing Rules change
+(PostgreSQL NOTIFY route_export, sent by triggers and by the Web UI's
+"Apply now"):
   1. marks `active` rows whose last_seen is older than ROUTE_TTL_HOURS as `stale`
   2. resolves every `active` row against enabled routing_rules
      (ip > domain > asn > org > category > country > default ISP) and updates target_isp
   3. atomically writes firewall routing files to EXPORT_DIR:
        routes.json          full export with rule provenance
        routes.csv           flat table
+       status.json          last cycle summary (read by the Web UI)
        isp/<isp>.txt        one CIDR per line (IPv4 /32, IPv6 /128) per ISP,
                             usable as an ipset / nftables set / pf table /
                             OPNsense-pfSense URL table / MikroTik address list
@@ -19,11 +22,12 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from resolver import Rule, RuleSet
+from routing_common.resolver import Rule, RuleSet
 from routing_common.config import database_dsn, env_float, env_int, env_str
 from routing_common.db import connect
 from routing_common.runtime import Stopper, heartbeat, setup_logging
@@ -35,6 +39,7 @@ INTERVAL = env_float("EXPORT_INTERVAL_SECONDS", 60)
 TTL_HOURS = env_float("ROUTE_TTL_HOURS", 168)
 DEFAULT_ISP = env_str("DEFAULT_ISP", "")  # used only when no 'default' rule exists
 FETCH_SIZE = env_int("EXPORT_FETCH_SIZE", 5000)
+DEBOUNCE_SECONDS = env_float("EXPORT_DEBOUNCE_SECONDS", 1.0)
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -72,6 +77,7 @@ def run_cycle(conn) -> dict:
         rules = load_rules(conn)
 
         routes, changes = [], []
+        rule_hits: dict[str, int] = defaultdict(int)
         with conn.cursor(name="export_rows") as cur:  # server-side cursor
             cur.itersize = FETCH_SIZE
             cur.execute(
@@ -85,6 +91,7 @@ def run_cycle(conn) -> dict:
                     changes.append((dec.target_isp, rid))
                 if dec.target_isp is None:
                     continue
+                rule_hits[str(dec.rule_id or 'DEFAULT_ISP')] += 1
                 routes.append({
                     "destination_ip": ip,
                     "prefix": f"{ip}/{32 if fam == 4 else 128}",
@@ -106,7 +113,8 @@ def run_cycle(conn) -> dict:
                 cur.executemany("UPDATE destination_routes SET target_isp = %s WHERE id = %s", changes)
 
     write_exports(routes)
-    return {"stale_marked": stale, "routes": len(routes), "target_isp_updated": len(changes)}
+    return {"stale_marked": stale, "routes": len(routes), "target_isp_updated": len(changes),
+            "rule_hits": dict(rule_hits)}
 
 
 def write_exports(routes: list[dict]) -> None:
@@ -146,27 +154,69 @@ def write_exports(routes: list[dict]) -> None:
                 atomic_write(f, f"# generated_at={generated} count=0\n")
 
 
+def wait_for_trigger(conn, stopper: Stopper, seconds: float) -> str:
+    """Sleep up to `seconds`, waking early on NOTIFY route_export.
+
+    Returns the wake-up reason. Bursts of notifications (e.g. several rule
+    edits in a row) are coalesced into one export.
+    """
+    deadline = time.monotonic() + seconds
+    while not stopper.stopped:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "interval"
+        sources = {n.payload for n in conn.notifies(timeout=min(remaining, 2.0))}
+        if sources:
+            time.sleep(DEBOUNCE_SECONDS)
+            sources |= {n.payload for n in conn.notifies(timeout=0.01)}  # drain the burst
+            return "change in " + ",".join(sorted(sources))
+        heartbeat()
+    return "stop"
+
+
+def write_status(stats: dict, reason: str, started: float) -> None:
+    """Small summary for the Web UI (the full data is in routes.json)."""
+    atomic_write(EXPORT_DIR / "status.json", json.dumps({
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "trigger": reason,
+        "duration_ms": round((time.monotonic() - started) * 1000),
+        "interval_seconds": INTERVAL,
+        "ttl_hours": TTL_HOURS,
+        **stats,
+    }, indent=2) + "\n")
+
+
 def main() -> None:
     import psycopg
 
     stopper = Stopper()
     dsn = database_dsn()
-    conn = connect(dsn, stopper, autocommit=True)
+    conn = None
+    reason = "startup"
     log.info("route exporter started (interval=%ss, ttl=%sh, export_dir=%s)", INTERVAL, TTL_HOURS, EXPORT_DIR)
     while not stopper.stopped:
         try:
+            if conn is None or conn.closed:
+                conn = connect(dsn, stopper, autocommit=True)
+                conn.execute("LISTEN route_export")  # Web UI "Apply now" + rule-change triggers
+            started = time.monotonic()
             stats = run_cycle(conn)
+            write_status(stats, reason, started)
             heartbeat()
-            log.info("export cycle: %s", stats)
+            log.info("export cycle (%s): %s", reason, {k: v for k, v in stats.items() if k != "rule_hits"})
         except psycopg.Error as exc:
             log.error("database error: %s", exc)
             conn.close()
-            if not stopper.wait(3):
-                conn = connect(dsn, stopper, autocommit=True)
+            stopper.wait(3)
             continue
         except OSError as exc:
             log.error("cannot write exports to %s: %s", EXPORT_DIR, exc)
-        stopper.wait(INTERVAL)
+        try:
+            reason = wait_for_trigger(conn, stopper, INTERVAL)
+        except psycopg.Error as exc:
+            log.error("database error while waiting: %s", exc)
+            conn.close()
+            reason = "reconnect"
     log.info("shutting down")
 
 

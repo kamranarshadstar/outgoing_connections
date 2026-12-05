@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}ISP Routing{% endblock %} · ISP Routing</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+{% if user %}
+<header class="topbar">
+  <a class="brand" href="/">ISP Routing</a>
+  <nav>
+    <a href="/" {% if nav == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
+    <a href="/rules" {% if nav in ('rules', 'rule_edit') %}aria-current="page"{% endif %}>Routing Rules</a>
+    <a href="/destinations" {% if nav in ('destinations', 'destination') %}aria-current="page"{% endif %}>Destinations</a>
+    <a href="/tester" {% if nav == 'tester' %}aria-current="page"{% endif %}>Rule tester</a>
+  </nav>
+  <form method="post" action="/logout" class="logout">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <span class="muted">{{ user }}</span>
+    <button class="btn ghost small" type="submit">Sign out</button>
+  </form>
+</header>
+{% endif %}
+<main class="{% block main_class %}page{% endblock %}">
+  {% for level, message in messages %}
+  <div class="flash {{ level }}" role="status">{{ message }}</div>
+  {% endfor %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>
