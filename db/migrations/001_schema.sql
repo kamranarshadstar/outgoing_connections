@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS routing_rules (
     enabled     BOOLEAN      NOT NULL DEFAULT TRUE,
     created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     CONSTRAINT routing_rules_match_type_chk
-        CHECK (match_type IN ('ip', 'domain', 'asn', 'org', 'category', 'default')),
+        CHECK (match_type IN ('ip', 'domain', 'asn', 'org', 'category', 'default')),  -- 003 adds 'country'
     CONSTRAINT routing_rules_match_value_chk
         CHECK (length(btrim(match_value)) > 0),
     CONSTRAINT routing_rules_target_isp_chk

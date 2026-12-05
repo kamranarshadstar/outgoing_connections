@@ -1,0 +1,60 @@
+{
+  "npm_registry": "https://registry.npmjs.org",
+  "sources": [
+    {
+      "name": "wp-statistics-geolite2-city",
+      "enabled": true,
+      "type": "npm",
+      "package": "geolite2-city",
+      "member": "package/GeoLite2-City.mmdb.gz",
+      "dest": "wp-statistics/geo/GeoLite2-City.mmdb",
+      "expect_key": "country",
+      "max_age_days": 14,
+      "licence": "MaxMind GeoLite2 EULA (incl. CC BY-SA 4.0). Built and published by wp-statistics/geo twice a week."
+    },
+    {
+      "name": "wp-statistics-dbip-city-lite",
+      "enabled": false,
+      "type": "npm",
+      "package": "dbip-city-lite",
+      "member": "package/dbip-city-lite.mmdb.gz",
+      "dest": "wp-statistics/geo/dbip-city-lite.mmdb",
+      "expect_key": "country",
+      "max_age_days": 45,
+      "licence": "DB-IP IP to City Lite, CC BY 4.0 (attribution to db-ip.com required). Published monthly by wp-statistics/geo."
+    },
+    {
+      "name": "dbip-asn-lite",
+      "enabled": true,
+      "type": "url",
+      "url": "https://download.db-ip.com/free/dbip-asn-lite-{year}-{month}.mmdb.gz",
+      "months_back": 2,
+      "dest": "asn/dbip-asn-lite.mmdb",
+      "expect_key": "autonomous_system_number",
+      "max_age_days": 45,
+      "licence": "DB-IP IP to ASN Lite, CC BY 4.0 (attribution to db-ip.com required). Published monthly by DB-IP."
+    },
+    {
+      "name": "ip-location-db-dbip-asn",
+      "enabled": false,
+      "type": "npm",
+      "package": "@ip-location-db/dbip-asn-mmdb",
+      "member": "package/dbip-asn.mmdb",
+      "dest": "asn/dbip-asn-npm.mmdb",
+      "expect_key": "autonomous_system_number",
+      "max_age_days": 45,
+      "licence": "DB-IP ASN Lite (CC BY 4.0) repackaged on npm by sapics/ip-location-db. Fallback mirror; check its publish date."
+    },
+    {
+      "name": "maxmind-geolite2-asn",
+      "enabled": false,
+      "type": "url",
+      "url": "https://download.maxmind.com/geoip/databases/GeoLite2-ASN/download?suffix=tar.gz",
+      "auth_env": ["MAXMIND_ACCOUNT_ID", "MAXMIND_LICENSE_KEY"],
+      "dest": "asn/GeoLite2-ASN.mmdb",
+      "expect_key": "autonomous_system_number",
+      "max_age_days": 14,
+      "licence": "MaxMind GeoLite2 EULA; needs a free MaxMind account + licence key."
+    }
+  ]
+}

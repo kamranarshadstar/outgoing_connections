@@ -3,7 +3,7 @@
 Every EXPORT_INTERVAL_SECONDS:
   1. marks `active` rows whose last_seen is older than ROUTE_TTL_HOURS as `stale`
   2. resolves every `active` row against enabled routing_rules
-     (ip > domain > asn > org > category > default ISP) and updates target_isp
+     (ip > domain > asn > org > category > country > default ISP) and updates target_isp
   3. atomically writes firewall routing files to EXPORT_DIR:
        routes.json          full export with rule provenance
        routes.csv           flat table
@@ -76,11 +76,11 @@ def run_cycle(conn) -> dict:
             cur.itersize = FETCH_SIZE
             cur.execute(
                 "SELECT id, host(destination_ip), family(destination_ip), domain, asn, org_name, "
-                "category, target_isp, hit_count, first_seen, last_seen "
+                "category, country_code, target_isp, hit_count, first_seen, last_seen "
                 "FROM destination_routes WHERE status = 'active' ORDER BY destination_ip"
             )
-            for (rid, ip, fam, domain, asn, org, category, current, hits, first, last) in cur:
-                dec = rules.resolve(ip, domain, asn, org, category)
+            for (rid, ip, fam, domain, asn, org, category, country, current, hits, first, last) in cur:
+                dec = rules.resolve(ip, domain, asn, org, category, country)
                 if dec.target_isp != current:
                     changes.append((dec.target_isp, rid))
                 if dec.target_isp is None:
@@ -96,6 +96,7 @@ def run_cycle(conn) -> dict:
                     "asn": asn,
                     "org_name": org,
                     "category": category,
+                    "country_code": country,
                     "hit_count": hits,
                     "first_seen": first.isoformat(),
                     "last_seen": last.isoformat(),
@@ -123,7 +124,7 @@ def write_exports(routes: list[dict]) -> None:
 
     buf = io.StringIO()
     cols = ["destination_ip", "prefix", "target_isp", "match_type", "match_value",
-            "matched_rule_id", "domain", "asn", "org_name", "category", "hit_count", "last_seen"]
+            "matched_rule_id", "domain", "asn", "org_name", "country_code", "category", "hit_count", "last_seen"]
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore", lineterminator="\n")
     w.writeheader()
     w.writerows(routes)

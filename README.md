@@ -1,9 +1,10 @@
 # Outbound Destination ISP-Routing
 
 A vendor-neutral system that collects the internet destinations your hosts and
-gateways talk to, adds ASN and organisation data from local GeoIP databases,
-picks a preferred ISP for each destination from **Routing Rules**, and exports
-plain route lists that any firewall can use.
+gateways talk to, and adds country, ASN and organisation data from local GeoIP
+databases. It keeps those databases up to date on its own schedule, picks a
+preferred ISP for each destination from **Routing Rules**, and exports plain
+route lists that any firewall can use.
 
 ```
  Host Collectors / Edge Collectors
@@ -16,12 +17,12 @@ plain route lists that any firewall can use.
  │  port :8080)     │           │ Redis Streams│                       │ upsert
  └──────────────────┘           └──────────────┘                       ▼
                                                               ┌──────────────────┐
-           ./data/geoip/*.mmdb ──ro──▶ enricher-worker ──────▶│ master-db        │
-           (+ optional ip-api.com    Enricher Worker          │ Target Store     │
-              fallback)              pending → active         │ (master_db)      │
-                                                              └────────┬─────────┘
-                                                                       │
-                                     route-exporter ◀──────────────────┘
+ npm: wp-statistics/geo ┐                                     │ master-db        │
+ DB-IP ASN Lite (monthly)┼▶ geoip-updater ─▶ ./data/geoip ─ro─▶ enricher-worker ─▶│ Target Store     │
+ (MaxMind, optional)    ┘   scheduled, verified,   *.mmdb      pending → active   │ (master_db)      │
+                            atomic swap                        re-enrich on update└────────┬─────────┘
+                                                                                           │
+                                     route-exporter ◀──────────────────────────────────────┘
                                      Route Exporter: stale expiry, rule resolution
                                             │
                                             ▼
@@ -35,8 +36,9 @@ plain route lists that any firewall can use.
 | Message Broker | `broker` | Redis Streams buffer for bursts of collector events (AOF persisted) |
 | Ingest Consumer | `ingest-consumer` | Batch idempotent upserts into `destination_routes` |
 | Target Store | `master-db` | PostgreSQL `master_db`: `destination_routes`, `routing_rules` |
-| Enricher Worker | `enricher-worker` | `pending` → `active`: ASN/org from local `.mmdb`, optional rate-limited external lookup. **Never sets `category`** |
-| Routing Rules | table `routing_rules` | `ip` / `domain` / `asn` / `org` / `category` / `default` → `target_isp` |
+| GeoIP Updater | `geoip-updater` | Downloads the [wp-statistics/geo](https://github.com/wp-statistics/geo) City database and an ASN database on a schedule, verifies them, and swaps them into `./data/geoip` |
+| Enricher Worker | `enricher-worker` | `pending` → `active`: country, ASN and org from local `.mmdb`, optional rate-limited external lookup. Re-enriches rows after a database update. **Never sets `category`** |
+| Routing Rules | table `routing_rules` | `ip` / `domain` / `asn` / `org` / `category` / `country` / `default` → `target_isp` |
 | Route Exporter | `route-exporter` | Marks expired rows `stale`, resolves rules, updates `target_isp`, writes the export files |
 
 ## Project layout
@@ -45,22 +47,25 @@ plain route lists that any firewall can use.
 compose.yaml              # main stack
 compose.debug.yaml        # optional: expose master-db/broker on 127.0.0.1
 .env.example
+config/geoip-sources.json # which .mmdb databases geoip-updater keeps current
 db/migrations/            # mounted into /docker-entrypoint-initdb.d
   001_schema.sql
   002_seed_rules.sql
+  003_geo_country.sql     # country_code, enriched_at, `country` rules
 services/                 # build context for all service images
   common/routing_common/  # shared helpers (config, IP filtering, heartbeat)
   ingest_api/             # FastAPI Ingest Endpoint
   ingest_consumer/
+  geoip_updater/          # scheduled .mmdb downloader
   enricher_worker/
   route_exporter/         # exporter.py + resolver.py (pure rule engine)
 collectors/               # stdlib-only Host/Edge Collector + Dockerfile
-data/geoip/               # bind mount (read-only) for *.mmdb
+data/geoip/               # bind mount: written by geoip-updater, read-only for the enricher
   wp-statistics/geo/
   asn/
 exports/                  # bind mount for firewall route exports
-tools/make_sample_mmdb.py # sample .mmdb files for a licence-free test
-tests/                    # unit tests (rule precedence, filters, parsing)
+tools/make_sample_mmdb.py # sample .mmdb files for an offline test
+tests/                    # unit tests (rules, filters, parsing, updater)
 ```
 
 ## Container and security model
@@ -68,7 +73,7 @@ tests/                    # unit tests (rule precedence, filters, parsing)
 * Images are pinned (`postgres:17.2-alpine`, `redis:7.4.1-alpine`,
   `python:3.12.8-slim-bookworm`); none use `:latest`.
 * Every service has `restart: unless-stopped`, a `healthcheck` and
-  `depends_on: condition: service_healthy`.
+  `depends_on` ordering (`condition: service_healthy` on the database and broker).
   * `master-db` uses `pg_isready`.
   * `broker` uses `redis-cli ping`.
   * `ingest-api` uses `GET /healthz`, which also checks that the broker is reachable.
@@ -77,9 +82,10 @@ tests/                    # unit tests (rule precedence, filters, parsing)
 * Networks:
   * `backend` is an `internal: true` bridge. `master-db`, `broker` and all
     workers sit on it, and it has no route to the internet.
-  * `edge` is an ordinary bridge. Only `ingest-api` (the single published
-    port) and `enricher-worker` (outbound access for the optional external
-    lookup) join it.
+  * `edge` is an ordinary bridge with internet access. Three services join it:
+    * `ingest-api`, for the single published port
+    * `enricher-worker`, for the optional external lookup
+    * `geoip-updater`, which is **only** on `edge` and cannot reach the database or broker
   * `master-db` and `broker` are never published unless you add `compose.debug.yaml`.
 * The application images use multi-stage builds: dependencies are built into a
   virtualenv and only that virtualenv is copied into the runtime stage.
@@ -87,7 +93,7 @@ tests/                    # unit tests (rule precedence, filters, parsing)
   `cap_drop: ALL` and `no-new-privileges`.
 * Persistent state lives in named volumes: `pgdata` (`master_db`) and
   `brokerdata` (Redis AOF).
-* Configuration, the `.mmdb` files (read-only) and the route exports are bind mounts.
+* Configuration, the `.mmdb` files and the route exports are bind mounts.
 
 ## Step-by-step startup
 
@@ -103,38 +109,71 @@ cp .env.example .env
 Edit `.env` and replace `POSTGRES_PASSWORD`, `REDIS_PASSWORD` and
 `INGEST_API_TOKEN`. You can generate a strong value with `openssl rand -hex 24`.
 
-### 3. Place the `.mmdb` databases
+### 3. GeoIP databases (automatic)
 
-The Enricher Worker recursively loads **every** `*.mmdb` under `./data/geoip`
-(mounted read-only at `/data/geoip`). It reloads them automatically when a file
-changes, so `geoipupdate` cron jobs need no container restart. ASN/ISP-type
-databases are consulted first.
+You don't need to download anything by hand. On startup, and then every
+`GEOIP_UPDATE_INTERVAL_HOURS` (default 12, plus up to 15 minutes of random
+jitter), `geoip-updater` checks each enabled source in
+`config/geoip-sources.json`.
 
-```
-data/geoip/
-├── wp-statistics/geo/GeoLite2-City.mmdb   # e.g. the WP Statistics geo database
-└── asn/GeoLite2-ASN.mmdb                  # REQUIRED for asn/org
-```
+| Source (default) | Enabled | File | Gives | Upstream update cadence |
+|---|---|---|---|---|
+| `wp-statistics-geolite2-city`: npm `geolite2-city`, the wp-statistics/geo build of MaxMind GeoLite2-City | yes | `wp-statistics/geo/GeoLite2-City.mmdb` | `country_code` | twice a week |
+| `dbip-asn-lite`: `download.db-ip.com/free/dbip-asn-lite-{year}-{month}.mmdb.gz` | yes | `asn/dbip-asn-lite.mmdb` | `asn`, `org_name` | monthly |
+| `wp-statistics-dbip-city-lite`: npm `dbip-city-lite` (wp-statistics/geo) | no | `wp-statistics/geo/dbip-city-lite.mmdb` | `country_code` (CC BY alternative) | monthly |
+| `ip-location-db-dbip-asn`: npm `@ip-location-db/dbip-asn-mmdb` | no | `asn/dbip-asn-npm.mmdb` | ASN mirror (last published June 2026) | irregular |
+| `maxmind-geolite2-asn`: MaxMind download API | no | `asn/GeoLite2-ASN.mmdb` | `asn`, `org_name` | twice a week; needs `MAXMIND_ACCOUNT_ID` / `MAXMIND_LICENSE_KEY` |
 
-Supported layouts:
+The wp-statistics/geo databases contain **country and city data only, with no
+ASN or organisation**. That is why an ASN source is enabled alongside them.
+jsDelivr's `cdn.jsdelivr.net/npm/geolite2-city/...` URL serves the same npm
+package that the updater fetches from the registry.
 
-* MaxMind GeoLite2/GeoIP2 **ASN**, **ISP**, and **Enterprise** (`traits`)
-* DB-IP **ip-to-asn-lite** (`.mmdb`)
-* IPinfo **lite** / **asn** / **country_asn**
+On each check, the updater does the following for every source:
 
-A City/Country database by itself carries no ASN or organisation data, so you
-also need one of the ASN sources above. Rows that no database resolves still
-become `active`: they route by `ip`, `domain` or `category` rules, or by the
-default ISP.
+1. **Detects a new version cheaply.**
+   * For npm sources it compares the registry's `latest` version with the version it installed last time.
+   * For URL sources it uses `ETag` / `If-Modified-Since`, and fills `{year}-{month}` with this month first, falling back to earlier months while the new file isn't published yet.
+   * When nothing changed, nothing is downloaded.
+2. **Verifies the download.** npm tarballs must match the registry's sha512
+   `integrity` hash. Download size and unpacked size are capped.
+3. **Validates the database.** The file must open as an MMDB, a probe lookup
+   (`8.8.8.8`) must return the expected field (`country` or
+   `autonomous_system_number`), and it must not be an older build than the
+   current file. Downgrades are refused.
+4. **Installs atomically.** It writes into the same directory, then renames
+   over the old file. The Enricher Worker's open reader keeps its old mapping,
+   so a half-written file is never visible.
+5. **Records status** in `data/geoip/.geoip-state.json`: version or URL, build
+   date, age, sha256 and the last error. If a source fails, the existing file
+   is kept and the other sources still update.
 
-```bash
-mkdir -p data/geoip/asn data/geoip/wp-statistics/geo
-cp /path/to/GeoLite2-ASN.mmdb  data/geoip/asn/
-cp /path/to/wp-content/uploads/wp-statistics/GeoLite2-City.mmdb data/geoip/wp-statistics/geo/   # optional
-```
+The Enricher Worker notices changed files on its next loop, reloads them, and
+**re-enriches every row that was enriched before the newest file arrived**.
+This uses local lookups only and doesn't change row status. The Route Exporter
+then re-resolves those rows on its next cycle. Until the first database exists,
+new rows stay `pending` (`ENRICH_REQUIRE_DATABASES=true`).
 
-To test without a licence, generate tiny sample databases instead. They cover
-Google, Cloudflare and Microsoft prefixes only.
+To add or replace a source (another country database, an IPinfo file, a
+mirror inside your network), edit `config/geoip-sources.json`. Each source
+needs:
+
+* `type`: `npm` (with `package` and optionally `member`) or `url`. A `url`
+  source can point at `.mmdb`, `.mmdb.gz` or `.tar.gz`, and can set `auth_env`
+  for basic auth.
+* `dest`: a relative path ending in `.mmdb`.
+* `expect_key`: the field the probe lookup must return.
+
+Set `"npm_registry"` to use an internal npm mirror. The updater honours
+`HTTPS_PROXY` / `NO_PROXY`.
+
+Licences: GeoLite2 data is governed by MaxMind's GeoLite EULA (which
+incorporates CC BY-SA 4.0). DB-IP Lite data is CC BY 4.0 and requires
+attribution to db-ip.com. Check that these fit your use before enabling them.
+
+**Offline or air-gapped hosts.** Disable the sources (`"enabled": false`) and
+copy `.mmdb` files into `data/geoip/` yourself. The enricher loads any `*.mmdb`
+under that directory. To test with a few prefixes only:
 
 ```bash
 pip install mmdb-writer==0.2.7 netaddr==1.3.0
@@ -144,17 +183,18 @@ pip install mmdb-writer==0.2.7 netaddr==1.3.0
 python tools/make_sample_mmdb.py ./data/geoip
 ```
 
-### 4. Prepare the export directory
+### 4. Prepare the writable bind mounts
 
-The Route Exporter runs as `EXPORT_UID:EXPORT_GID` (default `10001:10001`) and
-must be able to write `./exports`. Either give the directory to UID 10001:
+`geoip-updater` writes `./data/geoip` as `GEOIP_UID:GEOIP_GID`, and the Route
+Exporter writes `./exports` as `EXPORT_UID:EXPORT_GID`. Both default to
+`10001:10001`. Either give the directories to UID 10001:
 
 ```bash
-sudo chown 10001:10001 exports
+sudo chown -R 10001:10001 data/geoip exports
 ```
 
-Or keep the files owned by you by setting `EXPORT_UID` and `EXPORT_GID` in
-`.env` to the output of `id -u` and `id -g`.
+Or keep the files owned by you by setting the four variables in `.env` to the
+output of `id -u` and `id -g`.
 
 ### 5. Start
 
@@ -166,10 +206,19 @@ docker compose up -d --build
 docker compose ps
 ```
 
-All six services should report `(healthy)` within about 30–60 s. The schema and
-seed rules are applied automatically the first time `pgdata` is initialised.
+All seven services should report `(healthy)` within about 30–60 s. The schema
+and seed rules are applied automatically the first time `pgdata` is initialised.
+The first GeoIP download (about 25 MB for the City database) finishes a few
+seconds after `geoip-updater` starts. To watch it:
 
-To re-apply the migrations to an existing volume (they are idempotent), run:
+```bash
+docker compose logs -f geoip-updater
+```
+
+To re-apply the migrations to an existing volume, run the command below. The
+migrations are idempotent. This is also the **upgrade step** for an install
+created before `003_geo_country.sql` existed.
+
 
 ```bash
 docker compose exec -T master-db sh -c 'for f in /docker-entrypoint-initdb.d/*.sql; do psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f "$f"; done'
@@ -246,20 +295,38 @@ curl -s -X POST localhost:8080/v1/events \
         {"destination_ip":"255.255.255.255"}]}'
 ```
 
-**4. Ingest Consumer → Target Store.** 8.8.8.8 should have `hit_count = 2`.
+**4. GeoIP Updater.** Each enabled source should show `last_result` as
+`updated` or `unchanged`, with a recent `build_epoch`.
+
+```bash
+ls -l data/geoip/wp-statistics/geo data/geoip/asn
+```
+
+```bash
+jq 'map_values({last_result, version, age_days, last_error})' data/geoip/.geoip-state.json
+```
+
+To force an immediate check instead of waiting for the schedule:
+
+```bash
+docker compose run --rm geoip-updater --once
+```
+
+**5. Ingest Consumer → Target Store.** 8.8.8.8 should have `hit_count = 2`.
 
 ```bash
 docker compose exec -T master-db psql -U "$POSTGRES_USER" -d master_db -c "SELECT destination_ip, domain, status, hit_count FROM destination_routes ORDER BY 1;"
 ```
 
-**5. Enricher Worker.** After a few seconds, `status` should be `active` and
-`asn`/`org_name` filled where a `.mmdb` file knows the IP.
+**6. Enricher Worker.** After a few seconds, `status` should be `active`, with
+`country_code` filled from the wp-statistics City database and `asn`/`org_name`
+filled from the ASN database.
 
 ```bash
-docker compose exec -T master-db psql -U "$POSTGRES_USER" -d master_db -c "SELECT destination_ip, asn, org_name, category, status FROM destination_routes ORDER BY 1;"
+docker compose exec -T master-db psql -U "$POSTGRES_USER" -d master_db -c "SELECT destination_ip, country_code, asn, org_name, category, enriched_at, status FROM destination_routes ORDER BY 1;"
 ```
 
-**6. Route Exporter.** After one `EXPORT_INTERVAL_SECONDS` cycle, check `target_isp`:
+**7. Route Exporter.** After one `EXPORT_INTERVAL_SECONDS` cycle, check `target_isp`:
 
 ```bash
 docker compose exec -T master-db psql -U "$POSTGRES_USER" -d master_db -c "SELECT destination_ip, org_name, target_isp FROM destination_routes WHERE status='active' ORDER BY 1;"
@@ -277,7 +344,15 @@ cat exports/isp/isp2.txt
 jq '.isps, (.routes[] | {destination_ip, target_isp, match_type, match_value})' exports/routes.json
 ```
 
-**7. Rule precedence.** Pin an IP, which beats the org rule. 8.8.8.8 moves to
+**8. Country rule.** Enable the seeded (disabled) `country DE → isp2` rule.
+Any German destination without an ip, domain, asn, org or category match
+moves to `isp2` with `match_type: "country"`.
+
+```bash
+docker compose exec -T master-db psql -U "$POSTGRES_USER" -d master_db -c "UPDATE routing_rules SET enabled = TRUE WHERE match_type = 'country' AND match_value = 'DE';"
+```
+
+**9. Rule precedence.** Pin an IP, which beats the org rule. 8.8.8.8 moves to
 `isp3` with `match_type: "ip"`.
 
 ```bash
@@ -288,7 +363,7 @@ docker compose exec -T master-db psql -U "$POSTGRES_USER" -d master_db -c "INSER
 sleep "${EXPORT_INTERVAL_SECONDS:-60}"; grep -r 8.8.8.8 exports/isp/
 ```
 
-**8. Broker buffering.** Stop the consumer, send events, and confirm they wait
+**10. Broker buffering.** Stop the consumer, send events, and confirm they wait
 in the stream. Then start the consumer and check that the stream drains to 0.
 
 ```bash
@@ -307,16 +382,16 @@ docker compose exec -T broker redis-cli XLEN routing:events
 docker compose start ingest-consumer; sleep 5; docker compose exec -T broker redis-cli XLEN routing:events
 ```
 
-**9. Logs.**
+**11. Logs.**
 
 ```bash
-docker compose logs -f ingest-consumer enricher-worker route-exporter
+docker compose logs -f geoip-updater ingest-consumer enricher-worker route-exporter
 ```
 
 **Unit tests** (no Docker needed):
 
 ```bash
-pip install pytest httpx==0.28.1 maxminddb==2.6.2 redis==5.2.1
+pip install pytest httpx==0.28.1 maxminddb==2.6.2 redis==5.2.1 mmdb-writer==0.2.7 netaddr==1.3.0
 ```
 
 ```bash
@@ -325,10 +400,16 @@ python -m pytest -q tests
 
 ## Data model
 
-`destination_routes` follows the requested schema. It adds one nullable column,
-`category`. A `category` rule needs a value to match against, and the Enricher
-Worker must never assign one, so the column is filled by an operator, the future
-WebUI or an external classifier:
+`destination_routes` follows the requested schema, with three added nullable
+columns:
+
+| Column | Written by | Purpose |
+|---|---|---|
+| `category` | an operator, the future WebUI or an external classifier, **never** the Enricher Worker | input for `category` rules |
+| `country_code` | Enricher Worker, from the wp-statistics/geo City database | ISO-3166 alpha-2 code, input for `country` rules |
+| `enriched_at` | Enricher Worker | rows enriched before the newest `.mmdb` file are re-enriched automatically |
+
+Example of setting a category:
 
 ```sql
 UPDATE destination_routes SET category = 'streaming' WHERE domain LIKE '%.nflxvideo.net';
@@ -361,11 +442,15 @@ crashed consumer are reclaimed with `XAUTOCLAIM`.
 | `asn` | `15169` or `AS15169` | `asn` |
 | `org` | `Google` | case-insensitive substring of `org_name` |
 | `category` | `streaming` | case-insensitive equality with `category` |
+| `country` | `DE` (ISO-3166 alpha-2) | equality with `country_code` |
 | `default` | `*` | everything: the default ISP |
 
 How the Route Exporter picks a rule:
 
-1. **Strict type precedence:** `ip` > `domain` > `asn` > `org` > `category` > `default`.
+1. **Strict type precedence:** `ip` > `domain` > `asn` > `org` > `category` > `country` > `default`.
+   Country is the broadest signal, so it sits just above the default. An
+   operator-assigned category is more specific than where a server happens to
+   be located.
 2. Within one type, the lowest `priority` wins. Ties go to the most specific
    match (longest prefix, longest domain suffix, longest org string), then to
    the lowest `id`.
@@ -374,13 +459,15 @@ How the Route Exporter picks a rule:
 Only `enabled = TRUE` rules take part. `(match_type, lower(match_value))` is
 unique, so the WebUI cannot create ambiguous duplicates.
 
-The seed rules (`002_seed_rules.sql`) are:
+The seed rules (`002_seed_rules.sql`, plus `003_geo_country.sql` for the
+country example) are:
 
 * `org` `Google` → `isp2`
 * `asn` `13335` → `isp2`
 * `domain` `microsoft.com` → `isp1`
 * `category` `streaming` → `isp2`
 * a disabled sample `ip` rule
+* a disabled sample `country` `DE` → `isp2` rule
 * `default` `*` → `isp1`
 
 ### Export files (`./exports`)
@@ -390,7 +477,7 @@ never reads a half-written file. Only `active` rows are exported.
 
 | File | Content |
 |---|---|
-| `routes.json` | `generated_at`, per-ISP counts, and every route with the rule that matched it (`match_type`, `match_value`, `matched_rule_id`) |
+| `routes.json` | `generated_at`, per-ISP counts, and every route with its metadata (including `country_code`) and the rule that matched it (`match_type`, `match_value`, `matched_rule_id`) |
 | `routes.csv` | the same data as a flat table |
 | `isp/<isp>.txt` | one prefix per line (`/32` or `/128`) with a `#` header. An ISP whose routes all disappear gets an empty list rather than a stale one |
 
@@ -429,6 +516,8 @@ is for non-commercial use only.
 |---|---|
 | Expose db/broker on localhost for debugging | `docker compose -f compose.yaml -f compose.debug.yaml up -d` |
 | psql shell | `docker compose exec master-db psql -U "$POSTGRES_USER" -d master_db` |
+| Force a GeoIP update now | `docker compose run --rm geoip-updater --once` |
+| Change the GeoIP sources | edit `config/geoip-sources.json`, then `docker compose restart geoip-updater` |
 | Scale consumers | `docker compose up -d --scale ingest-consumer=3` |
 | Back up `master_db` | `docker compose exec -T master-db pg_dump -U "$POSTGRES_USER" -Fc master_db > master_db.dump` |
 | Stop (keeps data) | `docker compose down` |

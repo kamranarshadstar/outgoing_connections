@@ -6,3 +6,4 @@ __pycache__/
 data/geoip/**/*.mmdb
 exports/*
 !exports/.gitkeep
+data/geoip/.geoip-state.json

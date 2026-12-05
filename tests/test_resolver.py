@@ -10,21 +10,24 @@ RULES = [
     Rule(7, "ip", "8.8.8.8", "isp7"),
     Rule(8, "domain", "mail.google.com", "isp8"),
     Rule(9, "org", "Google Cloud", "isp9"),
+    Rule(10, "country", "us", "isp10"),
 ]
 rs = RuleSet.build(RULES)
 
 
-def isp(ip, domain=None, asn=None, org=None, category=None):
-    return rs.resolve(ip, domain, asn, org, category).target_isp
+def isp(ip, domain=None, asn=None, org=None, category=None, country=None):
+    return rs.resolve(ip, domain, asn, org, category, country).target_isp
 
 
 def test_strict_type_precedence():
-    full = dict(domain="www.google.com", asn=15169, org="Google LLC", category="streaming")
+    full = dict(domain="www.google.com", asn=15169, org="Google LLC", category="streaming", country="US")
     assert isp("8.8.8.8", **full) == "isp7"            # ip beats everything
     assert isp("8.8.4.4", **full) == "isp4"            # domain
     assert isp("8.8.4.4", asn=15169, org="Google LLC", category="streaming") == "isp3"
     assert isp("8.8.4.4", org="Google LLC", category="streaming") == "isp2"
-    assert isp("8.8.4.4", category="STREAMING") == "isp6"
+    assert isp("8.8.4.4", category="STREAMING", country="US") == "isp6"
+    assert isp("8.8.4.4", country="us") == "isp10"     # country below category
+    assert isp("8.8.4.4", country="DE") == "isp1"
     assert isp("8.8.4.4") == "isp1"
 
 
@@ -48,6 +51,7 @@ def test_ipv6_and_family_mismatch():
 
 
 def test_invalid_rules_are_skipped_and_no_default():
-    r = RuleSet.build([Rule(1, "ip", "not-an-ip", "x"), Rule(2, "asn", "ASxyz", "y"), Rule(3, "bogus", "v", "z")])
-    assert len(r.invalid) == 3
+    r = RuleSet.build([Rule(1, "ip", "not-an-ip", "x"), Rule(2, "asn", "ASxyz", "y"), Rule(3, "bogus", "v", "z"),
+                       Rule(4, "country", "USA", "w")])
+    assert len(r.invalid) == 4
     assert r.resolve("8.8.8.8", None, None, None, None).target_isp is None

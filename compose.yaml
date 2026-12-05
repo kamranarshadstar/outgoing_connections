@@ -1,6 +1,7 @@
 # Outbound destination ISP-routing system
 #   collectors -> ingest-api -> broker -> ingest-consumer -> master-db
-#   master-db  -> enricher-worker (pending -> active)
+#   geoip-updater -> ./data/geoip (scheduled wp-statistics/geo + ASN .mmdb downloads)
+#   master-db  -> enricher-worker (pending -> active, re-enrich on db update)
 #   master-db  -> route-exporter  (stale expiry, rule resolution, file export)
 name: isp-routing
 
@@ -117,6 +118,34 @@ services:
       start_period: 30s
     networks: [backend]
 
+  # ----------------------------------------------------------- GeoIP Updater
+  # Downloads/refreshes the .mmdb files on a schedule (config/geoip-sources.json)
+  #   one-off run:  docker compose run --rm geoip-updater --once
+  geoip-updater:
+    <<: *app
+    build: { context: ./services, dockerfile: geoip_updater/Dockerfile }
+    image: isp-routing/geoip-updater:1.0.0
+    # must be able to write the bind-mounted GeoIP directory (see README)
+    user: "${GEOIP_UID:-10001}:${GEOIP_GID:-10001}"
+    environment:
+      GEOIP_DIR: /data/geoip
+      GEOIP_SOURCES_FILE: /config/geoip-sources.json
+      GEOIP_UPDATE_INTERVAL_HOURS: ${GEOIP_UPDATE_INTERVAL_HOURS:-12}
+      GEOIP_UPDATE_JITTER_MINUTES: ${GEOIP_UPDATE_JITTER_MINUTES:-15}
+      MAXMIND_ACCOUNT_ID: ${MAXMIND_ACCOUNT_ID:-}
+      MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ${GEOIP_DIR_HOST:-./data/geoip}:/data/geoip
+      - ./config/geoip-sources.json:/config/geoip-sources.json:ro
+    healthcheck:
+      test: ["CMD", "python", "-m", "routing_common.runtime", "300"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    networks: [edge]           # internet only; no access to db or broker
+
   # --------------------------------------------------------- Enricher Worker
   enricher-worker:
     <<: *app
@@ -127,14 +156,17 @@ services:
       GEOIP_DIR: /data/geoip
       ENRICH_BATCH_SIZE: ${ENRICH_BATCH_SIZE:-200}
       ENRICH_MAX_ATTEMPTS: ${ENRICH_MAX_ATTEMPTS:-3}
+      ENRICH_REQUIRE_DATABASES: ${ENRICH_REQUIRE_DATABASES:-true}
       EXTERNAL_LOOKUP_ENABLED: ${EXTERNAL_LOOKUP_ENABLED:-false}
-      EXTERNAL_LOOKUP_URL: ${EXTERNAL_LOOKUP_URL:-http://ip-api.com/json/{ip}?fields=status,message,as,asname,org,isp}
+      EXTERNAL_LOOKUP_URL: ${EXTERNAL_LOOKUP_URL:-http://ip-api.com/json/{ip}?fields=status,message,countryCode,as,asname,org,isp}
       EXTERNAL_LOOKUP_RATE_PER_MIN: ${EXTERNAL_LOOKUP_RATE_PER_MIN:-40}
       EXTERNAL_LOOKUP_MAX_RETRIES: ${EXTERNAL_LOOKUP_MAX_RETRIES:-3}
     volumes:
       - ${GEOIP_DIR_HOST:-./data/geoip}:/data/geoip:ro
     depends_on:
       master-db: { condition: service_healthy }
+      # rows stay pending until the first databases exist (ENRICH_REQUIRE_DATABASES)
+      geoip-updater: { condition: service_started }
     healthcheck:
       test: ["CMD", "python", "-m", "routing_common.runtime", "300"]
       interval: 30s

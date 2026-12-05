@@ -51,14 +51,23 @@ def test_proc_net_parsing():
 
 
 @pytest.mark.parametrize("record,expected", [
-    ({"autonomous_system_number": 15169, "autonomous_system_organization": "Google LLC"}, (15169, "Google LLC")),
-    ({"asn": "AS13335", "as_name": "Cloudflare, Inc.", "country_code": "AU"}, (13335, "Cloudflare, Inc.")),
-    ({"asn": "AS8075", "name": "Microsoft Corporation", "domain": "microsoft.com"}, (8075, "Microsoft Corporation")),
-    ({"traits": {"autonomous_system_number": 3356, "isp": "Lumen"}}, (3356, "Lumen")),
-    ({"country": {"iso_code": "US"}}, (None, None)),
+    ({"autonomous_system_number": 15169, "autonomous_system_organization": "Google LLC"}, (15169, "Google LLC", None)),
+    ({"asn": "AS13335", "as_name": "Cloudflare, Inc.", "country_code": "AU"}, (13335, "Cloudflare, Inc.", "AU")),
+    ({"asn": "AS8075", "name": "Microsoft Corporation", "domain": "microsoft.com"}, (8075, "Microsoft Corporation", None)),
+    ({"traits": {"autonomous_system_number": 3356, "isp": "Lumen"}}, (3356, "Lumen", None)),
+    # wp-statistics/geo GeoLite2-City / DB-IP City Lite layout
+    ({"continent": {"code": "NA"}, "country": {"iso_code": "us", "names": {"en": "United States"}}}, (None, None, "US")),
+    ({"registered_country": {"iso_code": "DE"}}, (None, None, "DE")),
+    ({"country": {"iso_code": "EU-bogus"}}, (None, None, None)),
 ])
 def test_mmdb_record_extraction(record, expected):
-    assert enricher.extract(record) == expected
+    g = enricher.extract(record)
+    assert (g.asn, g.org, g.country) == expected
+
+
+def test_geo_merge_keeps_first_values():
+    g = enricher.Geo(15169, None, None).merge(enricher.Geo(1, "Google LLC", "US"))
+    assert (g.asn, g.org, g.country) == (15169, "Google LLC", "US") and g.complete
 
 
 def test_external_lookup_parsing_and_retry(monkeypatch):
@@ -69,14 +78,15 @@ def test_external_lookup_parsing_and_retry(monkeypatch):
         calls["n"] += 1
         if calls["n"] == 1:
             return httpx.Response(429)
-        return httpx.Response(200, json={"status": "success", "as": "AS15169 Google LLC",
+        return httpx.Response(200, json={"status": "success", "as": "AS15169 Google LLC", "countryCode": "US",
                                          "org": "Google Public DNS", "isp": "Google LLC"})
 
     ext = enricher.ExternalLookup(httpx.Client(transport=httpx.MockTransport(handler)))
     ext.min_interval = 0
     stopper = Stopper()
     monkeypatch.setattr(stopper, "wait", lambda s: False)
-    assert ext.lookup("8.8.8.8", stopper) == (15169, "Google Public DNS")
+    g = ext.lookup("8.8.8.8", stopper)
+    assert (g.asn, g.org, g.country) == (15169, "Google Public DNS", "US")
     assert calls["n"] == 2
 
 

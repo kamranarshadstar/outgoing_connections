@@ -1,6 +1,9 @@
 """Routing Rules resolution (pure, no I/O).
 
-Strict precedence by match_type:  ip > domain > asn > org > category > default
+Strict precedence by match_type:
+    ip > domain > asn > org > category > country > default
+(country sits below category: an operator-assigned category is more specific
+than the geography of the destination).
 Within one match_type: lowest priority value, then most specific match
 (longest CIDR prefix / longest domain suffix / longest org substring), then
 lowest rule id.
@@ -10,7 +13,7 @@ from __future__ import annotations
 import ipaddress
 from dataclasses import dataclass, field
 
-PRECEDENCE = ("ip", "domain", "asn", "org", "category", "default")
+PRECEDENCE = ("ip", "domain", "asn", "org", "category", "country", "default")
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,7 @@ class RuleSet:
     asn: dict[int, list[tuple[tuple, Rule]]] = field(default_factory=dict)
     org: list[tuple[tuple, str, Rule]] = field(default_factory=list)
     category: dict[str, list[tuple[tuple, Rule]]] = field(default_factory=dict)
+    country: dict[str, list[tuple[tuple, Rule]]] = field(default_factory=dict)
     default: Rule | None = None
     invalid: list[Rule] = field(default_factory=list)
 
@@ -59,6 +63,11 @@ class RuleSet:
                     rs.org.append(((r.priority, -len(v), r.id), v.casefold(), r))
                 elif t == "category":
                     rs.category.setdefault(v.casefold(), []).append(((r.priority, r.id), r))
+                elif t == "country":
+                    cc = v.upper()
+                    if len(cc) != 2 or not cc.isalpha():
+                        raise ValueError(v)
+                    rs.country.setdefault(cc, []).append(((r.priority, r.id), r))
                 elif t == "default":
                     if rs.default is None or (r.priority, r.id) < (rs.default.priority, rs.default.id):
                         rs.default = r
@@ -73,7 +82,8 @@ class RuleSet:
         return rs
 
     def resolve(self, ip: str, domain: str | None, asn: int | None,
-                org_name: str | None, category: str | None) -> Decision:
+                org_name: str | None, category: str | None,
+                country_code: str | None = None) -> Decision:
         addr = ipaddress.ip_address(ip)
         for _key, net, r in self.ip:  # already ordered by (priority, specificity, id)
             if addr.version == net.version and addr in net:
@@ -99,6 +109,9 @@ class RuleSet:
 
         if category and category.casefold() in self.category:
             return _d(min(self.category[category.casefold()], key=lambda x: x[0])[1])
+
+        if country_code and country_code.upper() in self.country:
+            return _d(min(self.country[country_code.upper()], key=lambda x: x[0])[1])
 
         if self.default is not None:
             return _d(self.default)
