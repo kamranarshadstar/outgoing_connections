@@ -67,8 +67,8 @@ MATCH_HELP = {
     "default": "Matches everything; value is always *",
 }
 
-if len(PASSWORD) < 12:
-    raise SystemExit("UI_PASSWORD must be set and at least 12 characters (see .env)")
+if len(PASSWORD) < 8:
+    raise SystemExit("UI_PASSWORD must be set and at least 8 characters (see .env)")
 if len(SESSION_SECRET) < 32:
     raise SystemExit("UI_SESSION_SECRET must be set and at least 32 characters (see .env)")
 

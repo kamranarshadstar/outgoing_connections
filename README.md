@@ -123,7 +123,7 @@ to them with `${NAME}`, so each secret is set in exactly one place:
 AUTH_TOKEN=...          # collectors' bearer token
 DB_PASSWORD=...
 BROKER_PASSWORD=...
-UI_ADMIN_PASSWORD=...   # Web UI login (min 12 chars)
+UI_ADMIN_PASSWORD=...   # Web UI login (min 8 chars)
 UI_SESSION_KEY=...      # Web UI cookie signing key (min 32 chars)
 MAXMIND_ID=             # optional
 MAXMIND_KEY=            # optional
