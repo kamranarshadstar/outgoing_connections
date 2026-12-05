@@ -49,6 +49,8 @@ EXPORT_DIR = Path(env_str("EXPORT_DIR", "/exports"))
 GEOIP_DIR = Path(env_str("GEOIP_DIR", "/data/geoip"))
 GEOIP_SOURCES_FILE = Path(env_str("GEOIP_SOURCES_FILE", "/config/geoip-sources.json"))
 GEOIP_TRIGGER_FILE = Path(env_str("GEOIP_TRIGGER_FILE", "/control/geoip-update-request"))
+GEOIP_PROGRESS_FILE = Path(env_str("GEOIP_PROGRESS_FILE", str(GEOIP_TRIGGER_FILE.parent / "geoip-progress.json")))
+GEOIP_RESULT_SHOW_SECONDS = 600  # keep a finished manual check's result on the dashboard this long
 DEFAULT_ISP = env_str("DEFAULT_ISP", "")
 EXPORT_INTERVAL = env_float("EXPORT_INTERVAL_SECONDS", 60)
 PAGE_SIZE = env_int("UI_PAGE_SIZE", 50)
@@ -293,6 +295,59 @@ def geoip_overview() -> list[dict]:
     return rows
 
 
+def geoip_live(just_requested: bool = False) -> dict | None:
+    """Live state of a GeoIP update for the dashboard panel, or None when idle.
+
+    requested: the Web UI asked and geoip-updater hasn't picked it up yet.
+    running:   an update pass is in progress (per-source status + download %).
+    done:      the last manual check finished less than 10 minutes ago.
+    """
+    progress = read_json(GEOIP_PROGRESS_FILE) or {}
+    now = time.time()
+    try:
+        requested_at = GEOIP_TRIGGER_FILE.stat().st_mtime
+    except OSError:
+        requested_at = None
+    if requested_at is not None and progress.get("state") != "running":
+        waited = int(now - requested_at)
+        return {"state": "requested", "waited": waited, "sources": [],
+                "message": "Waiting for geoip-updater to start…" if waited < 30 else
+                f"Requested {waited}s ago, geoip-updater has not picked it up. Is the container running?"}
+    if progress.get("state") == "running":
+        try:
+            idle = now - GEOIP_PROGRESS_FILE.stat().st_mtime
+        except OSError:
+            idle = 0
+        running = [s for s in progress.get("sources", []) if s["status"] not in ("queued", "updated", "up to date", "error")]
+        msg = f"Updating {running[0]['name']}…" if running else "Checking sources…"
+        if idle > 120:
+            msg = f"No progress for {int(idle)}s. geoip-updater may have stopped."
+        return {**progress, "message": msg}
+    if progress.get("state") == "done" and progress.get("trigger") == "web-ui" and progress.get("finished_at"):
+        age = now - datetime.fromisoformat(progress["finished_at"]).timestamp()
+        if age < GEOIP_RESULT_SHOW_SECONDS:
+            srcs = progress.get("sources", [])
+            n = {k: sum(1 for s in srcs if s["status"] == k) for k in ("updated", "up to date", "error")}
+            parts = [f"{n['updated']} updated" if n["updated"] else "",
+                     f"{n['up to date']} already up to date" if n["up to date"] else "",
+                     f"{n['error']} failed" if n["error"] else ""]
+            msg = "Finished: " + (", ".join(p for p in parts if p) or "nothing to do") + "."
+            if progress.get("error"):
+                msg = f"Update failed: {progress['error']}"
+            return {**progress, "message": msg, "finished_ago": ago(progress["finished_at"])}
+    if just_requested:  # right after the click, in case the updater consumed the request already
+        return {"state": "requested", "waited": 0, "sources": [], "message": "Waiting for geoip-updater to start…"}
+    return None
+
+
+@app.get("/api/geoip-status")
+def api_geoip_status(request: Request):
+    """Polled by the dashboard while a GeoIP update is requested or running."""
+    if not request.session.get("user"):
+        return JSONResponse({"error": "login required"}, status_code=401)
+    return geoip_live() or {"state": "idle"}
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request):
     require_user(request)
@@ -342,7 +397,7 @@ def dashboard(request: Request):
     return render(request, "dashboard.html", counts=counts, active=active, isps=isps, act=act, rules=rules,
                   export=export, export_at=export_at, health=health, geo=geo,
                   pending_changes=bool(last_rule_change and export_at and last_rule_change > export_at),
-                  geoip_requested=GEOIP_TRIGGER_FILE.exists())
+                  geoip=geoip_live(just_requested=request.query_params.get("geoip") == "requested"))
 
 
 @app.post("/apply")
@@ -362,10 +417,9 @@ def geoip_check(request: Request, csrf: str = Form("")):
     try:
         GEOIP_TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
         GEOIP_TRIGGER_FILE.touch()
-        flash(request, "GeoIP update requested. geoip-updater picks it up within about 10 seconds.")
     except OSError as exc:
         flash(request, f"Could not request a GeoIP update: {exc}", "bad")
-    return back("/")
+    return back("/?geoip=requested#geoip")  # progress is shown live in the GeoIP card
 
 
 @app.get("/exports/{path:path}")

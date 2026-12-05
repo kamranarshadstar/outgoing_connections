@@ -297,7 +297,7 @@ Browse to **http://<docker-host>:8081** from any machine on your network
 
 | Page | What you can do |
 |---|---|
-| **Dashboard** | See health (ingest, enricher backlog, exporter, GeoIP), routes per ISP with download links, the last export, and every GeoIP source's version, build date and errors. Use **Apply now** and **Check for updates now** |
+| **Dashboard** | See health (ingest, enricher backlog, exporter, GeoIP), routes per ISP with download links, the last export, and every GeoIP source's version, build date and errors. Use **Apply now** and **Check for updates now**. The GeoIP card shows the update's progress live: each source's step (checking, downloading with MB and %, verifying, installing) and the result (updated, up to date, or the error) |
 | **Routing Rules** | Add, edit, enable or disable, and delete rules. Values are validated and normalised (`de` → `DE`, `AS15169` → `15169`, `*.Example.com.` → `example.com`), and duplicates are refused. Each rule shows how many routes it decided in the last export |
 | **Destinations** | Search by IP, CIDR, domain, org, AS number, country or category, and filter by status or ISP. A row whose ISP changes with the current rules shows a `→ ispN` badge until the next export |
 | **Destination detail** | See all metadata, a **"Why this ISP?"** trace across every precedence level, and set the destination's `category` |

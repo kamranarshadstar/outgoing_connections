@@ -178,3 +178,22 @@ main.login { min-height: 100vh; display: grid; place-items: center; padding: 1re
   .page { padding: 1rem; }
   .grid-2 { grid-template-columns: 1fr; }
 }
+
+/* GeoIP update: live status inline in the dashboard card */
+.geoip-live { border: 1px solid var(--border); border-radius: 6px; padding: .6rem .8rem; margin: 0 0 1rem; }
+.geoip-live.requested, .geoip-live.running { border-color: var(--accent); }
+.geoip-live-msg { margin: 0; display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; font-weight: 600; }
+.geoip-steps { list-style: none; margin: .4rem 0 0; padding: 0; display: grid; gap: .3rem; }
+.geoip-steps:empty { display: none; }
+.geoip-steps li { display: flex; align-items: baseline; gap: .5rem; flex-wrap: wrap; }
+.geoip-steps .step-name { min-width: 14rem; }
+.geoip-steps .badge { color: var(--muted); background: var(--bg); }
+.geoip-steps .st-checking .badge, .geoip-steps .st-downloading .badge,
+.geoip-steps .st-verifying .badge, .geoip-steps .st-installing .badge { color: var(--accent); }
+.geoip-steps .st-updated .badge, .geoip-steps .st-up-to-date .badge { color: var(--ok); background: var(--ok-bg); }
+.geoip-steps .st-error .badge { color: var(--bad); background: var(--bad-bg); }
+.geoip-steps .st-error .step-detail { color: var(--bad); }
+.spinner { width: .9rem; height: .9rem; border: 2px solid var(--border); border-top-color: var(--accent);
+  border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }

@@ -175,7 +175,14 @@ def test_run_once_isolates_failures_and_writes_state(env):
         dict(name="off", type="url", enabled=False, url="https://example.invalid/x.mmdb",
              dest="asn/y.mmdb", expect_key="x"),
     ]}))
-    assert updater.run_once(root, cfg) is False
+    progress_file = tmp / "control" / "geoip-progress.json"
+    assert updater.run_once(root, cfg, updater.Progress(progress_file), trigger="web-ui") is False
+    progress = json.loads(progress_file.read_text())
+    assert progress["state"] == "done" and progress["trigger"] == "web-ui" and progress["finished_at"]
+    steps = {s["name"]: s for s in progress["sources"]}
+    assert set(steps) == {"city", "broken"}  # disabled sources are not listed
+    assert steps["city"]["status"] == "updated" and steps["city"]["detail"].startswith("1.0.1")
+    assert steps["broken"]["status"] == "error" and steps["broken"]["detail"]
     state = json.loads((root / ".geoip-state.json").read_text())
     assert state["city"]["last_result"] == "updated"
     assert state["broken"]["last_result"] == "error" and "last_error" in state["broken"]
@@ -195,3 +202,25 @@ def test_month_candidates_wrap_year():
 def test_source_config_validation(bad):
     with pytest.raises(ValueError):
         updater.Source.from_dict({**CITY_SRC, **bad})
+
+
+def test_progress_reports_each_step_and_download_percent(env):
+    root, reg, tmp = env
+    src = updater.Source.from_dict(CITY_SRC)
+    city = make_mmdb(tmp / "c.mmdb", {"country": {"iso_code": "US"}}, "GeoLite2-City")
+    publish_npm(reg, tmp, "geolite2-city", "1.0.1", city)
+    seen = []
+    updater.update_source(src, reg.as_uri(), {}, root, lambda status, detail=None, throttle=False:
+                          seen.append(status))
+    order = [s for i, s in enumerate(seen) if i == 0 or seen[i - 1] != s]
+    assert order == ["checking", "downloading", "verifying", "installing"]
+
+
+def test_progress_write_failure_is_harmless(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    p = updater.Progress(blocker / "sub" / "progress.json")  # parent is a file: cannot write
+    p.start("schedule", ["a"])
+    p.source("a", "checking")
+    p.finish()
+    assert p.data["state"] == "done"

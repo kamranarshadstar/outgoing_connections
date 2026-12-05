@@ -74,14 +74,26 @@
   </section>
 </div>
 
-<section class="card">
+{% set busy = geoip and geoip.state in ('requested', 'running') %}
+<section class="card" id="geoip">
   <div class="card-head">
     <h2>GeoIP databases</h2>
     <form method="post" action="/geoip/check">
       <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button class="btn small" type="submit" {% if geoip_requested %}disabled{% endif %}>
-        {% if geoip_requested %}Update requested…{% else %}Check for updates now{% endif %}</button>
+      <button class="btn small" type="submit" id="geoip-button" {% if busy %}disabled{% endif %}>
+        {% if busy %}Updating…{% else %}Check for updates now{% endif %}</button>
     </form>
+  </div>
+  <div id="geoip-live" class="geoip-live {{ geoip.state if geoip else '' }}" aria-live="polite"
+       {% if not geoip %}hidden{% endif %} data-state="{{ geoip.state if geoip else 'idle' }}">
+    <p class="geoip-live-msg">{% if busy %}<span class="spinner" aria-hidden="true"></span>{% endif %}<span class="msg">{{ geoip.message if geoip else '' }}</span>
+      {% if geoip and geoip.finished_ago %}<span class="muted small">({{ geoip.finished_ago }})</span>{% endif %}</p>
+    <ul class="geoip-steps">
+      {% for s in (geoip.sources if geoip else []) %}
+      <li class="st-{{ s.status|replace(' ', '-') }}"><span class="step-name">{{ s.name }}</span>
+        <span class="badge">{{ s.status }}</span>{% if s.detail %} <span class="muted small step-detail">{{ s.detail }}</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
   </div>
   <div class="table-wrap">
   <table>

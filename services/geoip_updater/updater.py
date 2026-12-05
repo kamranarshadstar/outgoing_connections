@@ -59,7 +59,66 @@ HTTP_TIMEOUT = env_float("GEOIP_HTTP_TIMEOUT", 60)
 STATE_FILE_NAME = ".geoip-state.json"
 # The Web UI's "Check now" button creates this file on the shared control volume
 TRIGGER_FILE = Path(env_str("GEOIP_TRIGGER_FILE", "/control/geoip-update-request"))
-TRIGGER_POLL_SECONDS = 10
+PROGRESS_FILE = Path(env_str("GEOIP_PROGRESS_FILE", str(TRIGGER_FILE.parent / "geoip-progress.json")))
+TRIGGER_POLL_SECONDS = 2
+
+
+class Progress:
+    """Live status of the current update pass, read by the Web UI dashboard.
+
+    Written atomically to the shared control volume. Failing to write it
+    (e.g. `--once` without /control) never affects the update itself.
+    """
+
+    def __init__(self, path: Path | None = PROGRESS_FILE):
+        self.path = path
+        self.data: dict = {}
+        self._last_write = 0.0
+        self._warned = False
+
+    def start(self, trigger: str, names: list[str]) -> None:
+        self.data = {"state": "running", "trigger": trigger, "started_at": _now(), "finished_at": None,
+                     "sources": [{"name": n, "status": "queued", "detail": None} for n in names]}
+        self.write()
+
+    def source(self, name: str, status: str, detail: str | None = None, throttle: bool = False) -> None:
+        for s in self.data.get("sources", []):
+            if s["name"] == name:
+                s["status"], s["detail"] = status, detail
+        self.write(throttle)
+
+    def finish(self) -> None:
+        if self.data:
+            self.data["state"] = "done"
+            self.data["finished_at"] = _now()
+            self.write()
+
+    def write(self, throttle: bool = False) -> None:
+        if self.path is None or (throttle and time.monotonic() - self._last_write < 0.5):
+            return
+        self._last_write = time.monotonic()
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".progress-")
+            with os.fdopen(fd, "w") as fh:
+                json.dump(self.data, fh)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            if not self._warned:
+                log.warning("cannot write progress file %s: %s", self.path, exc)
+                self._warned = True
+
+
+def _mb(n: int) -> str:
+    return f"{n / 2**20:.1f} MB"
+
+
+def _reporter(progress: "Progress | None", name: str):
+    def report(status: str, detail: str | None = None, throttle: bool = False) -> None:
+        if progress is not None:
+            progress.source(name, status, detail, throttle)
+    return report
 USER_AGENT = "geoip-updater/1.0"
 
 
@@ -123,22 +182,28 @@ def fetch_json(url: str) -> dict:
         return json.loads(resp.read(5 * 1024 * 1024))
 
 
-def download(url: str, dest: Path, headers: dict | None = None) -> dict:
-    """Stream url to dest (size-capped). Returns response headers. Raises NotModified on 304."""
+def download(url: str, dest: Path, headers: dict | None = None, on_progress=None) -> dict:
+    """Stream url to dest (size-capped). Returns response headers. Raises NotModified on 304.
+
+    on_progress(bytes_so_far, total_or_None) is called after every chunk."""
     try:
         resp = urllib.request.urlopen(_request(url, headers), timeout=HTTP_TIMEOUT)
     except urllib.error.HTTPError as exc:
         if exc.code == 304:
             raise NotModified() from exc
         raise
+    length = resp.headers.get("Content-Length")
+    expected = int(length) if length and length.isdigit() else None
     with resp, open(dest, "wb") as out:
         total = 0
-        while chunk := resp.read(1024 * 1024):
+        while chunk := resp.read(256 * 1024):
             total += len(chunk)
             if total > MAX_DOWNLOAD_BYTES:
                 raise SourceError(f"download exceeds {MAX_DOWNLOAD_BYTES // 2**20} MiB")
             out.write(chunk)
             heartbeat()
+            if on_progress:
+                on_progress(total, expected)
         return dict(resp.headers.items())
 
 
@@ -244,9 +309,17 @@ def month_candidates(template: str, months_back: int, today: date | None = None)
     return out
 
 
-def update_source(src: Source, registry: str, state: dict, root: Path = GEOIP_DIR) -> str:
-    """Bring one source up to date. Returns 'updated' or 'unchanged'."""
+def update_source(src: Source, registry: str, state: dict, root: Path = GEOIP_DIR,
+                  report=lambda *a, **k: None) -> str:
+    """Bring one source up to date. Returns 'updated' or 'unchanged'.
+
+    report(status, detail=None, throttle=False) receives live progress."""
     dest = root / src.dest
+
+    def downloaded(n: int, total: int | None) -> None:
+        detail = f"{_mb(n)} of {_mb(total)} ({n * 100 // total}%)" if total else _mb(n)
+        report("downloading", detail, throttle=True)
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     st = state.setdefault(src.name, {})
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".geoip-") as tmpdir:
@@ -255,6 +328,7 @@ def update_source(src: Source, registry: str, state: dict, root: Path = GEOIP_DI
         meta: dict = {}
 
         if src.type == "npm":
+            report("checking", f"latest version of {src.package}")
             pkg = urllib.parse.quote(src.package, safe="@")
             info = fetch_json(f"{registry}/{pkg.replace('/', '%2F')}/latest")
             version = info["version"]
@@ -262,7 +336,9 @@ def update_source(src: Source, registry: str, state: dict, root: Path = GEOIP_DI
                 return "unchanged"
             tarball = info["dist"]["tarball"]
             log.info("%s: downloading %s@%s", src.name, src.package, version)
-            download(tarball, download_path)
+            report("downloading", f"{src.package}@{version}")
+            download(tarball, download_path, on_progress=downloaded)
+            report("verifying", "registry integrity hash")
             verify_integrity(download_path, info["dist"].get("integrity"))
             meta = {"version": version, "url": tarball}
             name_hint = tarball
@@ -287,7 +363,8 @@ def update_source(src: Source, registry: str, state: dict, root: Path = GEOIP_DI
                         h["If-Modified-Since"] = st["last_modified"]
                 try:
                     log.info("%s: fetching %s", src.name, _redact(url))
-                    resp_headers = download(url, download_path, h)
+                    report("checking", urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+                    resp_headers = download(url, download_path, h, on_progress=downloaded)
                 except NotModified:
                     return "unchanged"
                 except urllib.error.HTTPError as exc:
@@ -303,6 +380,7 @@ def update_source(src: Source, registry: str, state: dict, root: Path = GEOIP_DI
                 raise SourceError(f"no candidate URL available ({last_err})")
 
         candidate = tmp / (dest.name + ".part")
+        report("verifying", "unpacking and test lookup")
         extract_mmdb(download_path, name_hint, src.member, candidate)
         info = validate_mmdb(candidate, src)
         existing = current_build(dest)
@@ -311,6 +389,7 @@ def update_source(src: Source, registry: str, state: dict, root: Path = GEOIP_DI
         if existing is not None and info["build_epoch"] == existing and dest.exists():
             st.update(meta)  # same build re-published; remember version/etag
             return "unchanged"
+        report("installing", dest.name)
         os.chmod(candidate, 0o644)
         with open(candidate, "rb") as fh:
             os.fsync(fh.fileno())
@@ -357,30 +436,40 @@ def save_state(root: Path, state: dict) -> None:
     os.replace(tmp, root / STATE_FILE_NAME)
 
 
-def run_once(root: Path = GEOIP_DIR, sources_file: Path = SOURCES_FILE) -> bool:
+def run_once(root: Path = GEOIP_DIR, sources_file: Path = SOURCES_FILE,
+             progress: Progress | None = None, trigger: str = "schedule") -> bool:
     """One update pass over all enabled sources. Returns True if all succeeded."""
     sources, registry = load_config(sources_file)
     root.mkdir(parents=True, exist_ok=True)
     state = load_state(root)
     ok = True
+    if progress is not None:
+        progress.start(trigger, [s.name for s in sources if s.enabled])
     for src in sources:
         if not src.enabled:
             continue
+        report = _reporter(progress, src.name)
         st = state.setdefault(src.name, {})
         st["dest"] = src.dest
         st["checked_at"] = _now()
         try:
-            result = update_source(src, registry, state, root)
+            result = update_source(src, registry, state, root, report)
             st["last_result"] = result
             st.pop("last_error", None)
+            current = st.get("version") or st.get("url", "").rsplit("/", 1)[-1]
             if result == "unchanged":
-                log.info("%s: up to date (%s)", src.name, st.get("version") or st.get("url", "").rsplit("/", 1)[-1])
+                log.info("%s: up to date (%s)", src.name, current)
+                report("up to date", current)
+            else:
+                built = datetime.fromtimestamp(st["build_epoch"], timezone.utc).date()
+                report("updated", f"{current}, built {built}")
         except Exception as exc:  # noqa: BLE001 - one bad source must not stop the others
             ok = False
             st["last_result"] = "error"
             st["last_error"] = f"{type(exc).__name__}: {exc}"[:500]
             level = logging.WARNING if (root / src.dest).exists() else logging.ERROR
             log.log(level, "%s: update failed, keeping existing file: %s", src.name, st["last_error"])
+            report("error", st["last_error"])
         if src.max_age_days and st.get("build_epoch"):
             age = (time.time() - st["build_epoch"]) / 86400
             st["age_days"] = round(age, 1)
@@ -388,6 +477,8 @@ def run_once(root: Path = GEOIP_DIR, sources_file: Path = SOURCES_FILE) -> bool:
                 log.warning("%s: database is %.0f days old (max_age_days=%s)", src.name, age, src.max_age_days)
         save_state(root, state)
         heartbeat()
+    if progress is not None:
+        progress.finish()
     return ok
 
 
@@ -412,12 +503,20 @@ def main() -> int:
         return 0 if run_once() else 1
 
     stopper = Stopper()
+    progress = Progress()
+    trigger = "startup"
     log.info("geoip-updater started (dir=%s, sources=%s, every %sh)", GEOIP_DIR, SOURCES_FILE, INTERVAL_HOURS)
     while not stopper.stopped:
+        consume_trigger()  # a request made while we were down is served by this pass
         try:
-            run_once()
+            run_once(progress=progress, trigger=trigger)
         except Exception as exc:  # noqa: BLE001 - e.g. malformed sources file
             log.error("update pass failed: %s", exc)
+            if progress.data.get("state") != "running":  # failed before the pass started
+                progress.start(trigger, [])
+            progress.data["error"] = f"{type(exc).__name__}: {exc}"[:300]
+            progress.finish()
+        trigger = "schedule"
         heartbeat()
         delay = INTERVAL_HOURS * 3600 + random.uniform(0, JITTER_MINUTES * 60)
         log.info("next check in %.1fh", delay / 3600)
@@ -426,6 +525,8 @@ def main() -> int:
             heartbeat()  # keep healthcheck green while idle
             if consume_trigger():
                 log.info("update requested from the Web UI")
+                trigger = "web-ui"
+                progress.start(trigger, [])  # show "running" at once, before sources load
                 break
             stopper.wait(min(TRIGGER_POLL_SECONDS, max(0, deadline - time.monotonic())))
     log.info("shutting down")

@@ -49,3 +49,56 @@ document.querySelectorAll("select[data-help-target]").forEach((select) => {
   setInterval(check, 3000);
   document.addEventListener("visibilitychange", check);
 })();
+
+// GeoIP update: show progress inline in the dashboard card while geoip-updater
+// works (requested -> checking -> downloading NN% -> verifying -> installed),
+// then reload once so the table shows the new versions.
+(() => {
+  const panel = document.getElementById("geoip-live");
+  if (!panel) return;
+  const busy = (state) => state === "requested" || state === "running";
+  if (!busy(panel.dataset.state)) return;
+  const button = document.getElementById("geoip-button");
+  const msg = panel.querySelector(".msg");
+  const list = panel.querySelector(".geoip-steps");
+  const draw = (data) => {
+    panel.className = "geoip-live " + data.state;
+    msg.textContent = data.message || "";
+    list.replaceChildren(...(data.sources || []).map((s) => {
+      const li = document.createElement("li");
+      li.className = "st-" + s.status.replace(/ /g, "-");
+      const name = document.createElement("span");
+      name.className = "step-name";
+      name.textContent = s.name;
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = s.status;
+      li.append(name, badge);
+      if (s.detail) {
+        const detail = document.createElement("span");
+        detail.className = "muted small step-detail";
+        detail.textContent = s.detail;
+        li.append(" ", detail);
+      }
+      return li;
+    }));
+  };
+  const tick = async () => {
+    try {
+      const res = await fetch("/api/geoip-status", { cache: "no-store", credentials: "same-origin" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (busy(data.state)) {
+        draw(data);
+        setTimeout(tick, 1000);
+      } else {
+        if (button) button.textContent = "Done";
+        // finished: reload without ?geoip=requested to show the new versions
+        window.location.replace("/#geoip");
+      }
+    } catch (_) {
+      setTimeout(tick, 3000);
+    }
+  };
+  setTimeout(tick, 1000);
+})();
