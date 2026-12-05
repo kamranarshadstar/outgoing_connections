@@ -106,8 +106,50 @@ Docker Engine 24+ with the Compose v2 plugin (`docker compose version`).
 cp .env.example .env
 ```
 
-Edit `.env` and replace `POSTGRES_PASSWORD`, `REDIS_PASSWORD` and
-`INGEST_API_TOKEN`. You can generate a strong value with `openssl rand -hex 24`.
+All secrets live in one block at the top of `.env`. Every other variable refers
+to them with `${NAME}`, so each secret is set in exactly one place:
+
+```dotenv
+# ---- Secrets ----
+AUTH_TOKEN=...          # collectors' bearer token
+DB_PASSWORD=...
+BROKER_PASSWORD=...
+MAXMIND_ID=             # optional
+MAXMIND_KEY=            # optional
+
+# ---- referenced below ----
+POSTGRES_PASSWORD=${DB_PASSWORD}
+REDIS_PASSWORD=${BROKER_PASSWORD}
+INGEST_API_TOKEN=${AUTH_TOKEN}
+MAXMIND_ACCOUNT_ID=${MAXMIND_ID}
+MAXMIND_LICENSE_KEY=${MAXMIND_KEY}
+```
+
+Generate the three secrets in one go:
+
+```bash
+sed -i -e "s/^AUTH_TOKEN=.*/AUTH_TOKEN=$(openssl rand -hex 24)/" -e "s/^DB_PASSWORD=.*/DB_PASSWORD=$(openssl rand -hex 24)/" -e "s/^BROKER_PASSWORD=.*/BROKER_PASSWORD=$(openssl rand -hex 24)/" .env
+```
+
+```bash
+chmod 600 .env
+```
+
+Docker Compose expands `${NAME}` inside `.env`, and so does a shell
+`set -a; . ./.env; set +a`, which the verification steps below use. Two
+rules apply:
+
+* A secret must be defined **above** the line that references it.
+* Keep secret values to letters and digits (hex is ideal). A `$` inside a value
+  would itself be read as a reference.
+
+To check what Compose resolved, without printing the values:
+
+```bash
+docker compose config --format json | jq '.services["ingest-api"].environment.INGEST_API_TOKEN | length'
+```
+
+`.env` is in `.gitignore`. Never commit it.
 
 ### 3. GeoIP databases (automatic)
 
