@@ -70,6 +70,33 @@ services:
       master-db: { condition: service_healthy }
     networks: [backend]
 
+  # Gives the writable bind mounts (./data/geoip, ./exports) to the UIDs that
+  # write them, on every `up`, so a fresh clone works without a manual chown.
+  # Runs as root with only the capabilities needed to change ownership, no
+  # network, then exits; geoip-updater and route-exporter wait for it.
+  init-dirs:
+    image: busybox:1.37.0
+    restart: "no"
+    read_only: true
+    network_mode: none
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
+    environment:
+      GEOIP_OWNER: "${GEOIP_UID:-10001}:${GEOIP_GID:-10001}"
+      EXPORT_OWNER: "${EXPORT_UID:-10001}:${EXPORT_GID:-10001}"
+    command:
+      - sh
+      - -euc
+      - >-
+        mkdir -p /data/geoip /exports/isp &&
+        chown -R "$$GEOIP_OWNER" /data/geoip && chmod -R u+rwX,go+rX /data/geoip &&
+        chown -R "$$EXPORT_OWNER" /exports && chmod -R u+rwX,go+rX /exports &&
+        echo "init-dirs: /data/geoip -> $$GEOIP_OWNER, /exports -> $$EXPORT_OWNER"
+    volumes:
+      - ${GEOIP_DIR_HOST:-./data/geoip}:/data/geoip
+      - ${EXPORT_DIR_HOST:-./exports}:/exports
+
   # ---------------------------------------------------------- Message Broker
   broker:
     image: redis:7.4.1-alpine
@@ -145,8 +172,10 @@ services:
     <<: *app
     build: { context: ./services, dockerfile: geoip_updater/Dockerfile }
     image: isp-routing/geoip-updater:1.0.0
-    # must be able to write the bind-mounted GeoIP directory (see README)
+    # owns the bind-mounted GeoIP directory (init-dirs sets that up)
     user: "${GEOIP_UID:-10001}:${GEOIP_GID:-10001}"
+    depends_on:
+      init-dirs: { condition: service_completed_successfully }
     environment:
       GEOIP_DIR: /data/geoip
       GEOIP_SOURCES_FILE: /config/geoip-sources.json
@@ -214,6 +243,7 @@ services:
     volumes:
       - ${EXPORT_DIR_HOST:-./exports}:/exports
     depends_on:
+      init-dirs: { condition: service_completed_successfully }
       master-db: { condition: service_healthy }
       db-migrate: { condition: service_completed_successfully }
     healthcheck:

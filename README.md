@@ -244,18 +244,17 @@ pip install mmdb-writer==0.2.7 netaddr==1.3.0
 python tools/make_sample_mmdb.py ./data/geoip
 ```
 
-### 4. Prepare the writable bind mounts
+### 4. Writable folders (automatic)
 
 `geoip-updater` writes `./data/geoip` as `GEOIP_UID:GEOIP_GID`, and the Route
-Exporter writes `./exports` as `EXPORT_UID:EXPORT_GID`. Both default to
-`10001:10001`. Either give the directories to UID 10001:
+Exporter writes `./exports` as `EXPORT_UID:EXPORT_GID` (both `10001:10001` by
+default). You don't need to prepare anything: the one-shot `init-dirs` service
+creates both folders if needed and gives them to those IDs on every
+`docker compose up`, then exits (`Exited (0)` is normal). It has no network and
+only the capabilities needed to change ownership.
 
-```bash
-sudo chown -R 10001:10001 data/geoip exports
-```
-
-Or keep the files owned by you by setting the four variables in `.env` to the
-output of `id -u` and `id -g`.
+To keep the files owned by your own user instead, set the four variables in
+`.env` to the output of `id -u` and `id -g`.
 
 ### 5. Start
 
